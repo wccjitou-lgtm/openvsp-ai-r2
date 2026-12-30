@@ -25,6 +25,9 @@ from __future__ import annotations
 
 import math
 import os
+import re
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -107,7 +110,7 @@ def add_table_block(doc: Document, paragraph: Paragraph,
         _shade_cell(cell)
     for row in rows:
         cells = table.add_row().cells
-        for index, value in enumerate(row):
+        for index, value in enumerate(row[:len(cells)]):
             _set_cell_text(cells[index], value, size=font_size)
     if widths:
         for row in table.rows:
@@ -308,7 +311,8 @@ def normalize_data(result: dict[str, Any] | None = None,
         design.setdefault("configuration", spec_dict.get("config", "conventional"))
         design.setdefault("configuration_label",
                           {"vtail": "V 尾布局", "conventional": "常规尾翼布局",
-                           "flying_wing": "飞翼布局"}.get(
+                           "flying_wing": "飞翼布局", "canard": "鸭翼布局",
+                           "tandem": "串列翼布局"}.get(
                                str(design.get("configuration")), "常规尾翼布局"))
         design.setdefault("name", spec_dict.get("name") or "AI 设计无人机")
         design.setdefault("engine", spec_dict.get("engine", "electric"))
@@ -341,6 +345,7 @@ def normalize_data(result: dict[str, Any] | None = None,
     # 稳定性
     stability = _as_dict(merged.get("stability"))
     merged["stability"] = stability
+    merged["dynamic_stability"] = _as_dict(merged.get("dynamic_stability"))
     merged["cruise"] = _as_dict(merged.get("cruise"))
     merged["optimization"] = _as_dict(merged.get("optimization"))
     files = _as_dict(merged.get("files"))
@@ -358,6 +363,10 @@ def generate_figures(rows: list[dict[str, Any]], figures_dir: Path,
     figures: dict[str, str] = {}
     if not rows:
         return figures
+    # 若存在 β=0 纵向算例，过滤掉非零侧滑行以避免极曲线折线错乱
+    beta_zero = [r for r in rows if abs(float(r.get("Beta", r.get("beta_deg", 0.0)) or 0.0)) < 1e-6]
+    if beta_zero:
+        rows = beta_zero
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -445,11 +454,16 @@ def generate_ga_convergence_figure(history: Any, figures_dir: Path,
         if not isinstance(item, dict):
             continue
         try:
-            generations.append(float(item.get("gen")))
-            best_values.append(float(item.get("best_ld")))
-            avg_values.append(float(item.get("avg_ld")))
+            g_val = float(item.get("gen"))
+            b_val = float(item.get("best_ld"))
+            a_val = float(item.get("avg_ld"))
         except (TypeError, ValueError):
             continue
+        if not (math.isfinite(g_val) and math.isfinite(b_val) and math.isfinite(a_val)):
+            continue
+        generations.append(g_val)
+        best_values.append(b_val)
+        avg_values.append(a_val)
     if len(generations) < 1:
         return figures
     try:
@@ -495,11 +509,14 @@ def generate_ga_convergence_figure(history: Any, figures_dir: Path,
 def _requirement_table(design: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
     configuration = str(design.get("configuration_label")
                         or {"vtail": "V 尾布局", "conventional": "常规尾翼布局",
-                            "flying_wing": "飞翼布局"}.get(
+                            "flying_wing": "飞翼布局", "canard": "鸭翼布局",
+                            "tandem": "串列翼布局"}.get(
                                 str(design.get("configuration")), "常规布局"))
     engine = str(design.get("engine", ""))
     engine_label = {"electric": "电动（锂电池 + 螺旋桨）", "EJ115": "EJ115 涡喷发动机",
-                    "TWP50": "TWP50 涡桨发动机"}.get(engine, engine)
+                    "TWP50": "TWP50 涡桨发动机", "turboprop": "涡桨发动机",
+                    "turbojet": "涡喷发动机", "piston": "活塞/油动发动机",
+                    "hybrid": "油电混合动力"}.get(engine, engine)
     mtow = design.get("mtow_kg")
     altitude = design.get("altitude_m")
     vmin = design.get("speed_min_ms")
@@ -508,12 +525,16 @@ def _requirement_table(design: dict[str, Any]) -> tuple[list[str], list[list[Any
     rows: list[list[Any]] = []
     if mtow is not None:
         rows.append(["最大起飞重量", f"{_num(mtow, 1)} kg", "设计输入"])
+    if design.get("payload_kg") is not None:
+        rows.append(["任务载荷质量", f"{_num(design['payload_kg'], 2)} kg", "设计输入"])
     if altitude is not None:
         rows.append(["设计飞行高度", f"{_num(altitude, 0)} m", "ISA 标准大气"])
     if vmin is not None and vmax is not None:
         rows.append(["飞行速度范围", f"{_num(vmin, 1)} ~ {_num(vmax, 1)} m/s", "设计输入"])
     if vcru is not None:
         rows.append(["巡航速度", f"{_num(vcru, 1)} m/s", "速度范围内选取"])
+    if design.get("stall_speed_max_ms") is not None:
+        rows.append(["最大允许失速速度", f"≤ {_num(design['stall_speed_max_ms'], 1)} m/s", "显式硬约束"])
     rows.append(["气动布局", configuration, "需求解析"])
     if engine_label:
         rows.append(["动力形式", engine_label, "需求解析"])
@@ -521,7 +542,10 @@ def _requirement_table(design: dict[str, Any]) -> tuple[list[str], list[list[Any
         rows.append(["纵向静稳定裕度目标",
                      f"{_num(float(design['static_margin']) * 100.0, 1)} % MAC", "设计约束"])
     if design.get("max_span_m") is not None:
-        rows.append(["翼展限制", f"≤ {_num(design['max_span_m'], 2)} m", "设计约束"])
+        span_op = str(design.get("span_operator") or "le").lower()
+        span_sym = {"le": "≤", "ge": "≥", "eq": "="}.get(span_op, "≤")
+        span_label = {"le": "翼展上限", "ge": "翼展下限", "eq": "翼展要求"}.get(span_op, "翼展限制")
+        rows.append([span_label, f"{span_sym} {_num(design['max_span_m'], 2)} m", "设计约束"])
     if design.get("airfoil_root"):
         rows.append(["翼型", str(design["airfoil_root"]), "需求解析 / 自动选型"])
     selection = design.get("airfoil_selection")
@@ -556,11 +580,20 @@ def _geometry_table(design: dict[str, Any], geometry: dict[str, Any],
             add("机翼根部 Y 偏移", _num(wing.get("root_y_m"), 3), "m")
             add("机翼暴露气动面积", _num(wing.get("exposed_area_m2"), 3), "m²")
             add("机翼暴露展长", _num(wing.get("exposed_span_m"), 3), "m")
-            add("根部裁剪", "机翼/平尾按机身局部宽度外移并裁剪", "")
+            add("根部裁剪", "机翼/辅助升力面按机身截面真实壁面半宽外移并贴合裁剪", "")
         add("平均气动弦 MAC", _num(sizing.get("mac_m", wing.get("mac_m")), 4), "m")
         add("机翼后掠角", _num(wing.get("sweep_deg"), 1), "°")
         add("机翼上反角", _num(wing.get("dihedral_deg"), 1), "°")
+        if wing.get("twist_deg") not in (None, 0, 0.0):
+            add("翼尖几何扭转（洗出）", _num(wing.get("twist_deg"), 2), "°")
+        if wing.get("incidence_deg") not in (None, 0, 0.0):
+            add("主翼安装角", _num(wing.get("incidence_deg"), 2), "°")
         add("翼型", wing.get("airfoil"), "—")
+    winglet = _as_dict(geometry.get("winglet"))
+    if winglet:
+        add("对称翼梢小翼高度", _num(winglet.get("panel_height_m"), 3), "m")
+        add("翼梢小翼双侧总面积", _num(winglet.get("area_m2"), 4), "m²")
+        add("翼梢小翼外倾角", _num(winglet.get("cant_deg"), 1), "°")
     if fuselage:
         add("机身长度", _num(fuselage.get("length_m"), 3), "m")
         add("机身最大直径", _num(fuselage.get("max_diameter_m"), 3), "m")
@@ -572,28 +605,48 @@ def _geometry_table(design: dict[str, Any], geometry: dict[str, Any],
             add("机身规则依据", str(fuselage.get("rationale")), "")
     vtail = _as_dict(geometry.get("vtail"))
     if vtail:
+        v_area = vtail.get("total_area_m2") or vtail.get("area_m2")
+        if v_area is None and vtail.get("panel_span_m"):
+            v_area = (
+                ((vtail.get("root_chord_m") or 0) + (vtail.get("tip_chord_m") or 0))
+                * float(vtail.get("panel_span_m") or 0)
+            )
         add("V 尾单侧展长", _num(vtail.get("panel_span_m"), 3), "m")
         add("V 尾上反角", _num(vtail.get("dihedral_deg"), 1), "°")
-        add("V 尾总面积", _num(vtail.get("total_area_m2"), 3), "m²")
+        add("V 尾总面积", _num(v_area, 3), "m²")
     htail = _as_dict(geometry.get("htail"))
     if htail:
-        add("平尾面积（完整）", _num(htail.get("area_m2"), 3), "m²")
+        h_area = htail.get("area_m2") or htail.get("full_area_m2")
+        if h_area is None and htail.get("span_m"):
+            h_area = (
+                0.5 * ((htail.get("root_chord_m") or 0) + (htail.get("tip_chord_m") or 0))
+                * float(htail.get("span_m") or 0)
+            )
+        add("平尾面积（完整）", _num(h_area, 3), "m²")
         add("平尾展长", _num(htail.get("span_m"), 3), "m")
         if htail.get("trimmed_to_fuselage"):
             add("平尾根部 Y 偏移", _num(htail.get("root_y_m"), 3), "m")
             add("平尾暴露气动面积", _num(htail.get("exposed_area_m2"), 3), "m²")
     canard = _as_dict(geometry.get("canard"))
     if canard:
-        add("鸭翼面积", _num(0.5 * ((canard.get("root_chord_m") or 0) +
-                                     (canard.get("tip_chord_m") or 0)) *
+        add("鸭翼面积", _num(canard.get("area_m2") or 0.5 * ((canard.get("root_chord_m") or 0) +
+                                      (canard.get("tip_chord_m") or 0)) *
                              (canard.get("span_m") or 0), 3), "m²")
         add("鸭翼展长", _num(canard.get("span_m"), 3), "m")
+        add("鸭翼安装角", _num(canard.get("incidence_deg"), 2), "°")
+        add("鸭翼翼型", canard.get("airfoil"), "—")
+        if sizing.get("canard_volume_coeff") is not None:
+            add("鸭翼容积系数 Vc", _num(sizing.get("canard_volume_coeff"), 3), "—")
     tandem = _as_dict(geometry.get("tandem_wing"))
     if tandem:
-        add("后翼面积", _num(0.5 * ((tandem.get("root_chord_m") or 0) +
-                                     (tandem.get("tip_chord_m") or 0)) *
+        add("串列后翼面积", _num(tandem.get("area_m2") or 0.5 * ((tandem.get("root_chord_m") or 0) +
+                                      (tandem.get("tip_chord_m") or 0)) *
                              (tandem.get("span_m") or 0), 3), "m²")
-        add("后翼展长", _num(tandem.get("span_m"), 3), "m")
+        add("串列后翼展长", _num(tandem.get("span_m"), 3), "m")
+        add("双升力面总有效面积", _num(sizing.get("effective_lifting_area_m2"), 3), "m²")
+        if sizing.get("vertical_stagger_mac") is not None:
+            add("前后翼高低错位", _num(sizing.get("vertical_stagger_mac"), 3), "MAC")
+        add("串列后翼翼型", tandem.get("airfoil"), "—")
     vtail_conv = _as_dict(geometry.get("vtail_conventional"))
     vtail_right = _as_dict(geometry.get("vtail_right"))
     if vtail_conv:
@@ -607,14 +660,17 @@ def _geometry_table(design: dict[str, Any], geometry: dict[str, Any],
         else:
             total_area = left_area
         add("垂尾布局", "双垂尾" if vtail_right else "单垂尾", "")
-        add("垂尾总面积", _num(total_area, 3) if total_area is not None else None, "m²")
-        add("单片垂尾面积", left_area, "m²")
+        add("垂尾总面积" if vtail_right else "垂尾面积", _num(total_area, 3) if total_area is not None else None, "m²")
+        if vtail_right:
+            add("单片垂尾面积", left_area, "m²")
         add("垂尾展长", _num(vtail_conv.get("span_m"), 3), "m")
         add("垂尾容量系数 Vv", _num(vtail_conv.get("volume_coeff"), 4), "—")
         add("垂尾容量目标", _num(vtail_conv.get("volume_target"), 4), "—")
     if reference:
         add("参考面积 Sref", _num(reference.get("sref_m2"), 4), "m²")
-        if wing.get("trimmed_to_fuselage"):
+        if tandem:
+            add("参考面积约定", "串列翼以双升力面（前翼+后翼）总面积作为参考面积 Sref", "")
+        elif wing.get("trimmed_to_fuselage"):
             add("参考面积约定", "Sref 仍为完整机翼面积；升力面为裁剪后的暴露机翼", "")
         add("参考弦长 Cref", _num(reference.get("cref_m"), 4), "m")
         add("参考展长 Bref", _num(reference.get("bref_m"), 4), "m")
@@ -624,7 +680,8 @@ def _geometry_table(design: dict[str, Any], geometry: dict[str, Any],
 def _component_table(components: list[dict[str, Any]]) -> tuple[list[str], list[list[Any]]]:
     rows: list[list[Any]] = []
     role_labels = {"fuselage": "机身", "wing": "机翼", "htail": "平尾",
-                   "vtail": "垂尾", "vtail_pair": "V 尾"}
+                   "vtail": "垂尾", "vtail_pair": "V 尾", "winglet": "翼梢小翼",
+                   "canard": "鸭翼", "tandem_wing": "串列后翼"}
     for component in components:
         role = str(component.get("role", ""))
         params = _as_dict(component.get("params"))
@@ -652,7 +709,8 @@ def _component_table(components: list[dict[str, Any]]) -> tuple[list[str], list[
 
 
 def _analysis_setup_table(reference: dict[str, Any], flow: dict[str, Any],
-                          design: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+                          design: dict[str, Any],
+                          polar_rows: list[dict[str, Any]] | None = None) -> tuple[list[str], list[list[Any]]]:
     rows = [
         ["求解器", "VSPAERO（VLM 薄面涡格法）", "—"],
         ["参考面积 Sref", _num(reference.get("sref_m2"), 4), "m²"],
@@ -664,9 +722,15 @@ def _analysis_setup_table(reference: dict[str, Any], flow: dict[str, Any],
         ["大气密度 ρ", _num(flow.get("density_kgm3"), 4), "kg/m³"],
         ["马赫数 Ma", _num(flow.get("mach"), 3), "—"],
     ]
-    if design.get("aoa_npts"):
-        rows.append(["迎角范围", f"{_num(design.get('aoa_start'), 1)} ~ "
-                                 f"{_num(design.get('aoa_end'), 1)}", "°"])
+    aoa_start = design.get("aoa_start")
+    aoa_end = design.get("aoa_end")
+    aoa_npts = design.get("aoa_npts")
+    if not aoa_npts and polar_rows:
+        alphas = [float(r["AoA"]) for r in polar_rows if isinstance(r, dict) and r.get("AoA") is not None]
+        if alphas:
+            aoa_start, aoa_end, aoa_npts = min(alphas), max(alphas), len(alphas)
+    if aoa_npts:
+        rows.append(["迎角范围", f"{_num(aoa_start, 1)} ~ {_num(aoa_end, 1)}", "°"])
     return ["项目", "数值", "单位"], rows
 
 
@@ -674,6 +738,9 @@ def _polar_table(rows: list[dict[str, Any]], limit: int = 12) -> tuple[list[str]
     headers = ["α (°)", "CL", "CD", "L/D", "CMy", "CS"]
     selected: list[list[Any]] = []
     valid_rows = [normalize_polar_row(row) for row in rows if isinstance(row, dict)]
+    beta_zero = [r for r in valid_rows if abs(float(r.get("Beta", 0.0) or 0.0)) < 1e-6]
+    if beta_zero:
+        valid_rows = beta_zero
     step = max(1, len(valid_rows) // limit) if len(valid_rows) > limit else 1
     for row in valid_rows[::step][:limit]:
         cl = row.get("CLtot", row.get("CL"))
@@ -742,6 +809,13 @@ def _ga_bounds_table(ga_meta: dict[str, Any]) -> tuple[list[str], list[list[Any]
         "sweep_deg": "后掠角 (°)",
         "dihedral_deg": "上反角 (°)",
         "tail_scale": "尾翼面积比",
+        "tail_dihedral_deg": "V 尾上反角 (°)",
+        "twist_deg": "翼尖扭转角 (°)",
+        "winglet_scale": "翼梢小翼比例",
+        "canard_area_scale": "鸭翼面积比例",
+        "canard_incidence_deg": "鸭翼安装角 (°)",
+        "tandem_rear_scale": "串列后翼面积比例",
+        "tandem_decalage_deg": "串列翼安装角差 (°)",
     }
     rows: list[list[Any]] = []
     for name, item in bounds.items():
@@ -885,10 +959,12 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
     # 封面
     blocks["{%TITLE%}"] = [("para", title, 26, "center", HEI, True)]
     blocks["{%SUBTITLE%}"] = [("para", "气动设计分析报告", 20, "center", HEI, True)]
+    vsp_ver_raw = str(_as_dict(data.get("geometry")).get("openvsp_version") or "OpenVSP 3.51.3").strip()
+    tool_banner = vsp_ver_raw if "VSPAERO" in vsp_ver_raw else f"{vsp_ver_raw} + VSPAERO"
     meta_lines = [
         f"设计任务：{design.get('name', '')}",
         f"气动布局：{design.get('configuration_label', '')}",
-        f"设计工具：OpenVSP 3.51.3 + VSPAERO",
+        f"设计工具：{tool_banner}",
         f"报告日期：{date_text}",
     ]
     blocks["{%META%}"] = [("para", line, 11, "center", SONG, False) for line in meta_lines]
@@ -911,11 +987,54 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
         requirement_blocks.append(("para", "主要设计假设：", 10.5, "justify", HEI, True))
         requirement_blocks.extend(("bullet", str(item), 10.5, "left", SONG, False)
                                   for item in assumptions[:8])
+        if len(assumptions) > 8:
+            requirement_blocks.append((
+                "para",
+                f"（其余 {len(assumptions) - 8} 项假设已省略，共 {len(assumptions)} 项）",
+                9.5, "justify", SONG, False))
     requirement_blocks.append(("table", *_requirement_table(design)))
     typed_req = _typed_requirements_table(design)
     if typed_req[1]:
-        requirement_blocks.append(("caption", "表 1-1 类型化需求（schema 2.0，确认状态由用户/入口决定）"))
+        requirement_blocks.append(("caption", "表 1-1 类型化任务需求（MissionSpec v3，SI 归一化）"))
         requirement_blocks.append(("table", *typed_req))
+    mission_sizing = _as_dict(data.get("mission_sizing"))
+    if mission_sizing.get("ok"):
+        ms_rec = _as_dict(mission_sizing.get("recommended"))
+        ms_ws = _as_dict(mission_sizing.get("wing_loading_n_m2"))
+        ms_ec = _as_dict(mission_sizing.get("energy_closure"))
+        ms_rows = [
+            ["优化目标优先级", str(mission_sizing.get("objective_priority", "balanced")), "任务驱动"],
+            ["主导约束", str(mission_sizing.get("dominant_constraint", "—")), "W/S 约束图"],
+            ["选定翼载 W/S", f"{_num(ms_ws.get('chosen'), 1)} N/m²",
+             f"失速上限 {_num(ms_ws.get('stall_max'), 1)} N/m²"],
+            ["推荐翼面积 / AR / 后掠",
+             f"{_num(ms_rec.get('wing_area_m2'), 3)} m² / {_num(ms_rec.get('aspect_ratio'), 2)} / {_num(ms_rec.get('sweep_deg'), 1)}°",
+             f"预估巡航 L/D={_num(ms_rec.get('ld_cruise_est'), 1)}"],
+            ["预估航时 / 航程",
+             f"{_num(ms_ec.get('estimated_endurance_h'), 2)} h / {_num(ms_ec.get('estimated_range_km'), 0)} km",
+             f"可用能源质量 {_num(ms_ec.get('available_energy_mass_kg'), 1)} kg"],
+        ]
+        requirement_blocks.append(("caption", "表 1-2 任务约束图（W/S - P/W）与能量闭合预估"))
+        requirement_blocks.append(("table", ["项目", "数值/结论", "说明"], ms_rows))
+    layout_cmp = _as_dict(data.get("layout_comparison"))
+    if layout_cmp.get("comparison"):
+        cmp_rows = [
+            [
+                str(r.get("label", r.get("configuration", ""))),
+                "可行" if r.get("feasible") else "超限",
+                _num(r.get("wing_area_m2"), 3),
+                _num(r.get("aspect_ratio"), 2),
+                _num(r.get("ld_cruise_est"), 1),
+                _num(r.get("v_stall_est_ms"), 1),
+                _num(r.get("score"), 1),
+            ]
+            for r in layout_cmp.get("comparison") or []
+        ]
+        requirement_blocks.append(("caption", "表 1-3 跨气动布局定量权衡对比"))
+        requirement_blocks.append(("table", ["构型", "可行性", "翼面积(m²)", "AR", "预估L/D", "失速(m/s)", "综合分"], cmp_rows))
+        if layout_cmp.get("recommendation_reason"):
+            requirement_blocks.append(("para", "布局权衡建议：" + str(layout_cmp["recommendation_reason"]),
+                                       10.0, "justify", SONG, False))
     blocks["{%REQUIREMENTS%}"] = requirement_blocks
 
     # 2 几何
@@ -930,11 +1049,15 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
     blocks["{%PARAMS%}"] = param_blocks
 
     # 3 计算设置
+    has_fuselage = bool(_as_dict(geometry.get("fuselage")))
+    setup_text = (
+        "采用 VSPAERO 涡格法（VLM）计算机翼、辅助升力面与尾翼的定常气动特性；"
+        + ("机身按厚体处理、不参与升力面网格。" if has_fuselage else "无独立机身飞翼构型直接对主翼与翼梢小翼开展薄面求解。")
+        + "计算设置见表 4。"
+    )
     setup_blocks: list[tuple] = [
-        ("para", "采用 VSPAERO 涡格法（VLM）计算机翼与尾翼的定常气动特性；"
-                 "机身按厚体处理、不参与升力面网格。计算设置见表 4。",
-         10.5, "justify", SONG, False),
-        ("table", *_analysis_setup_table(reference, flow, design)),
+        ("para", setup_text, 10.5, "justify", SONG, False),
+        ("table", *_analysis_setup_table(reference, flow, design, polar_rows=polar_rows)),
     ]
     vspaero_meta = _as_dict(data.get("vspaero"))
     if vspaero_meta.get("run_id"):
@@ -945,11 +1068,16 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
             f"独立运行目录={vspaero_meta.get('run_dir') or '—'}。",
             9.2, "justify", SONG, False))
     if cruise.get("cl_cruise") is not None:
+        visc_part = (
+            f"；计入全机粘性部件寄生阻力后估算巡航 L/D≈{_num(cruise.get('ld_cruise_viscous_est'), 2)}"
+            + (f"、需用功率约 {_num(cruise.get('power_required_viscous_kw'), 2)} kW" if cruise.get("power_required_viscous_kw") is not None else "")
+            if cruise.get("ld_cruise_viscous_est") is not None else ""
+        )
         setup_blocks.append((
             "para",
             f"巡航状态按 CL={_num(cruise.get('cl_cruise'), 4)} 计算，"
-            f"对应巡航升阻比 L/D={_num(cruise.get('ld_cruise'), 2)}，"
-            f"需用功率约 {_num(cruise.get('power_required_kw'), 2)} kW。",
+            f"VSPAERO 无粘巡航升阻比 L/D={_num(cruise.get('ld_cruise'), 2)}，"
+            f"理论需用功率约 {_num(cruise.get('power_required_kw'), 2)} kW{visc_part}。",
             10.5, "justify", SONG, False))
     blocks["{%ANALYSIS_SETUP%}"] = setup_blocks
 
@@ -971,26 +1099,47 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
     else:
         result_blocks.append(("para", "未获得有效 VSPAERO 极曲线数据，本报告仅列出解析估算结果。",
                               10.5, "justify", SONG, False))
+    aero_corr = _as_dict(data.get("aero_corrections"))
+    if aero_corr:
+        cd0_b = _as_dict(aero_corr.get("cd0_buildup"))
+        corr_rows = [
+            ["三维粘性有效最大升力 CLmax_eff", _num(aero_corr.get("cl_max_effective"), 3),
+             str(_as_dict(aero_corr.get("airfoil_2d")).get("source") or "DATCOM 粘性修正")],
+            ["VSPAERO 扫描最大 CL（无粘线性区）", _num(aero_corr.get("cl_max_in_scan"), 3),
+             "位于扫描边界（非真实失速）" if aero_corr.get("cl_max_at_scan_boundary") else "扫描内峰值"],
+            ["部件积累零升阻力 CD0_buildup", _num(cd0_b.get("cd0_total"), 5),
+             f"Re≈{_num(cd0_b.get('re_wing'), 0)}，Ma={_num(cd0_b.get('mach'), 3)}"],
+            ["含机身/杂项粘性修正巡航 L/D", _num(cruise.get("ld_cruise_viscous_est"), 2),
+             f"VSPAERO 原始巡航 L/D={_num(cruise.get('ld_cruise'), 2)}"],
+        ]
+        result_blocks.append(("caption", "表 6-1 粘性失速与部件寄生阻力修正摘要"))
+        result_blocks.append(("table", ["修正项", "数值", "来源/说明"], corr_rows))
+        for warn_item in (aero_corr.get("warnings") or [])[:4]:
+            result_blocks.append(("bullet", str(warn_item), 9.5, "left", SONG, False))
     decision = _as_dict(data.get("design_decision"))
     if decision:
+        ev_st = str(decision.get("evidence_status", "incomplete"))
+        feas_st = str(decision.get("feasibility_status", "unknown"))
+        rec_st = str(decision.get("recommendation_status", "diagnostic_only"))
+        ev_note = (
+            "核心硬约束已绑定 VSPAERO 运行标识与结果文件，但仍处于概念设计 VLM 级别，工程放行前需 CFD/风洞与结构校核。"
+            if ev_st == "complete"
+            else "部分检查尚未绑定完整证据或硬约束未全部满足，当前结论仅供诊断参考，不可直接作为工程放行依据。"
+        )
         result_blocks.insert(0, (
             "para",
-            "可靠设计状态：任务=" + str(decision.get("task_status", "—")) +
-            "；可行性=" + str(decision.get("feasibility_status", "—")) +
-            "；证据=" + str(decision.get("evidence_status", "—")) +
-            "；推荐=" + str(decision.get("recommendation_status", "—")) +
-            "。本报告中的经验准则尚未绑定 run_id/原始文件证据，"
-            "因此证据状态为不完整，不能把本报告表述为已验证可行或飞行放行。"
-            "经验准则和气动公式仅作设计辅助，不是硬性合格判据。",
+            f"可靠设计状态：任务={decision.get('task_status', '—')}；可行性={feas_st}；"
+            f"证据={ev_st}；推荐级别={rec_st}。{ev_note}",
             10.5, "justify", SONG, False))
     blocks["{%RESULTS%}"] = result_blocks
 
     # 5 稳定性
     stability_blocks: list[tuple] = [("table", *_stability_table(stability, design))]
     static_margin = stability.get("static_margin")
-    if static_margin is not None:
-        verdict = "满足" if (design.get("static_margin") is not None and
-                             abs(float(static_margin) - float(design["static_margin"])) <= 0.03) \
+    if _is_number(static_margin):
+        target_sm = design.get("static_margin")
+        verdict = "满足" if (_is_number(target_sm) and
+                             abs(float(static_margin) - float(target_sm)) <= 0.03) \
             else "偏离"
         stability_blocks.append((
             "para",
@@ -999,6 +1148,14 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
             f"SM={_num(float(static_margin) * 100.0, 2)}% MAC，"
             f"相对设计目标{verdict}目标要求；纵向静稳定性"
             f"{'满足要求' if stability.get('stable') else '需进一步调整重心或尾容量'}。",
+            10.5, "justify", SONG, False))
+    trim_info = _as_dict(data.get("trim"))
+    if trim_info.get("available"):
+        stability_blocks.append((
+            "para",
+            f"巡航零舵偏配平分析：零升力矩 CM0={_num(trim_info.get('cm0'), 4)}，"
+            f"巡航点（CL={_num(trim_info.get('cl_cruise'), 3)}）力矩 CM={_num(trim_info.get('cm_at_cruise'), 4)}，"
+            f"自然配平升力系数 CL_trim={_num(trim_info.get('cl_trim'), 3)}。{trim_info.get('note', '')}",
             10.5, "justify", SONG, False))
     criteria = _as_dict(data.get("design_criteria"))
     if criteria:
@@ -1024,6 +1181,69 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
         elif criteria.get("overall") == "pass":
             stability_blocks.append(("para", "所有经验准则检查通过。",
                                      10.5, "justify", SONG, False))
+    dyn = _as_dict(data.get("dynamic_stability"))
+    dyn_modes = _as_dict(dyn.get("modes"))
+    if dyn_modes:
+        dyn_inertia = _as_dict(dyn.get("inertia_kgm2"))
+        dyn_deriv = _as_dict(dyn.get("derivatives"))
+        dyn_dist = _as_dict(dyn.get("disturbance"))
+        stability_blocks.append((
+            "para",
+            f"动稳定性与操纵性专项分析（{dyn.get('solver_label', '参数化分析')}）："
+            f"三轴转动惯量 Ix={_num(dyn_inertia.get('ix'), 3)} kg·m²、"
+            f"Iy={_num(dyn_inertia.get('iy'), 3)} kg·m²、"
+            f"Iz={_num(dyn_inertia.get('iz'), 3)} kg·m²；"
+            f"受迫扰动工况为{dyn_dist.get('label', '升降舵脉冲')}"
+            f"（幅值 {_num(dyn_dist.get('amplitude'), 2)}，脉宽 {_num(dyn_dist.get('pulse_width_s'), 2)} s，"
+            f"仿真时长 {_num(dyn_dist.get('sim_time_s'), 1)} s）。"
+            f"五模态特征值与 MIL-F-8785C 飞行品质评定见表 5-7。",
+            10.5, "justify", SONG, False))
+        dyn_headers = ["方向", "模态", "F1 / τ", "周期 (s)", "阻尼比 ζ", "t2 (s)", "特征根 λ", "飞行品质等级", "来源"]
+        dyn_rows: list[list[str]] = []
+        for mkey in ("short_period", "phugoid", "roll", "spiral", "dutch_roll"):
+            m = _as_dict(dyn_modes.get(mkey))
+            if not m:
+                continue
+            dir_cn = "纵向" if m.get("direction") == "longitudinal" else "横航向"
+            fd = float(m.get("frequency_damped_hz") or 0.0)
+            tau = m.get("time_constant_s")
+            ft = f"F1={fd:.3f} Hz" if fd > 1e-5 else (f"τ={float(tau):.3f} s" if tau is not None else "—")
+            per = _num(m.get("period_s"), 2) if m.get("period_s") is not None else "—"
+            t2 = _num(m.get("t2_s"), 2) if m.get("t2_s") is not None else "—"
+            eigs = m.get("eigenvalues") or []
+            if len(eigs) == 2 and abs(float(eigs[0].get("im", 0.0))) > 1e-4:
+                eig_str = f"{float(eigs[0]['re']):+.3f}±{abs(float(eigs[0]['im'])):.3f}j"
+            elif eigs:
+                eig_str = f"{float(eigs[0]['re']):+.3f}"
+            else:
+                eig_str = "—"
+            src = "VSPAERO" if m.get("source") == "vspaero" else "快速近似"
+            dyn_rows.append([
+                dir_cn,
+                str(m.get("label") or mkey),
+                ft,
+                per,
+                _num(m.get("damping_ratio"), 3),
+                t2,
+                eig_str,
+                str(m.get("mil_level") or "—"),
+                src,
+            ])
+        if dyn_rows:
+            stability_blocks.append(("caption", "表 5-7 动稳定性五模态分析与 MIL-F-8785C 飞行品质评估"))
+            stability_blocks.append(("table", dyn_headers, dyn_rows))
+        stability_blocks.append((
+            "para",
+            f"三轴操纵效率估算：升降舵效率 {_num(dyn_deriv.get('elevator_efficiency'), 3)} deg/deg，"
+            f"副翼滚转效率 {_num(dyn_deriv.get('aileron_efficiency'), 3)} deg/s/deg，"
+            f"方向舵偏航效率 {_num(dyn_deriv.get('rudder_efficiency'), 3)} deg/s/deg。",
+            10.5, "justify", SONG, False))
+        for w_item in (dyn.get("warnings") or [])[:4]:
+            stability_blocks.append(("bullet", str(w_item), 9.5, "left", SONG, False))
+        if figures.get("fig_dyn_poles"):
+            stability_blocks.append(("image", figures["fig_dyn_poles"], "图 5-1  飞行器动稳定性 s 平面特征根分布图"))
+        if figures.get("fig_dyn_response"):
+            stability_blocks.append(("image", figures["fig_dyn_response"], "图 5-2  受迫扰动时间响应曲线"))
     blocks["{%STABILITY%}"] = stability_blocks
 
     # 6 优化
@@ -1033,12 +1253,21 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
         optimization.get("method", "")).startswith("遗传算法")
     if optimization:
         if is_ga:
+            gene_keys = list((ga_meta.get("bounds") or {}).keys())
+            gene_labels = {
+                "wing_area_m2": "机翼面积", "aspect_ratio": "展弦比", "taper_ratio": "梢根比",
+                "sweep_deg": "后掠角", "dihedral_deg": "上反角", "tail_scale": "尾翼比例",
+                "tail_dihedral_deg": "V 尾上反角", "twist_deg": "翼尖扭转角", "winglet_scale": "翼梢小翼比例",
+                "canard_area_scale": "鸭翼面积比例", "canard_incidence_deg": "鸭翼安装角",
+                "tandem_rear_scale": "串列后翼比例", "tandem_decalage_deg": "串列翼安装角差",
+            }
+            vars_desc = "、".join(gene_labels.get(k, k) for k in gene_keys) if gene_keys else "机翼面积、展弦比、梢根比、后掠角等关键总体参数"
             optimization_blocks.append((
                 "para",
-                "采用遗传算法（GA）对机翼面积、展弦比、梢根比、后掠角、上反角与尾翼面积比"
-                "进行寻优；每个个体均通过 OpenVSP 参数化建模 + VSPAERO 极曲线真实评估巡航"
-                "升阻比，并施加失速余量、静稳定裕度与翼展约束惩罚。基线/最优方案对比见"
-                "表 7，变量边界与最优基因见表 8，每代收敛历史见表 9、图 4。",
+                f"采用构型自适应遗传算法（GA）对{vars_desc}"
+                "进行联合寻优；每个个体均通过 OpenVSP 参数化建模 + VSPAERO 极曲线并融合全机粘性"
+                "部件寄生阻力 CD0 评估巡航升阻比，同时施加翼展、失速、静稳定、巡航配平与航向尾容约束。"
+                "基线/最优方案对比见表 7，变量边界与最优基因见表 8，每代收敛历史见表 9、图 4。",
                 10.5, "justify", SONG, False))
             optimization_blocks.append(("table", *_optimization_table(optimization)))
             if ga_meta.get("bounds"):
@@ -1051,6 +1280,22 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
             if figures.get("fig_ga_convergence"):
                 optimization_blocks.append((
                     "image", figures["fig_ga_convergence"], "图 4  GA 收敛曲线"))
+            pareto_front = ga_meta.get("pareto_front") or []
+            if isinstance(pareto_front, list) and pareto_front:
+                p_rows = [
+                    [
+                        item.get("index"),
+                        _num(item.get("cruise_ld"), 2),
+                        _num(item.get("area_m2"), 3),
+                        _num(item.get("span_m"), 3),
+                        _num(item.get("aspect_ratio"), 2),
+                        "可行" if item.get("feasible") else "超限",
+                    ]
+                    for item in pareto_front[:8] if isinstance(item, dict)
+                ]
+                if p_rows:
+                    optimization_blocks.append(("caption", "表 9-1 GA 非支配帕累托前沿（巡航 L/D vs 机翼紧凑度）"))
+                    optimization_blocks.append(("table", ["评估#", "巡航 L/D", "翼面积(m²)", "翼展(m)", "展弦比", "约束状态"], p_rows))
             eval_count = ga_meta.get("evaluation_count")
             elapsed = ga_meta.get("elapsed_s")
             if eval_count is not None or elapsed is not None:
@@ -1068,9 +1313,13 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
                 "在翼展限制与失速约束内对翼面积/展弦比进行解析网格搜索，结果见表 7。",
                 10.5, "justify", SONG, False))
             optimization_blocks.append(("table", *_optimization_table(optimization)))
-            if optimization.get("rebuild"):
+            if optimization.get("rebuilt") or optimization.get("rebuild_performed"):
                 optimization_blocks.append((
                     "para", "解析优化方案相对基准方案改善超过阈值，已按优化参数重建几何并复算。",
+                    10.5, "justify", SONG, False))
+            elif optimization.get("rebuild"):
+                optimization_blocks.append((
+                    "para", "解析优化发现超过阈值的改进空间，但本次未启用自动重建复算，保留原设计方案（可启用 rebuild_on_optimize 执行复算）。",
                     10.5, "justify", SONG, False))
             else:
                 optimization_blocks.append((
@@ -1080,43 +1329,81 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
         optimization_blocks.append(("para", "本次运行未执行解析优化。", 10.5, "justify", SONG, False))
     stability_iterations = data.get("stability_iterations") or []
     if isinstance(stability_iterations, list) and stability_iterations:
-        optimization_blocks.append(("caption", "表 6-0 静稳定多轮检查与复算"))
+        optimization_blocks.append(("caption", "表 10-1 静稳定多轮检查与复算"))
         optimization_blocks.append(("table", *_stability_iterations_table(stability_iterations)))
     iterations = data.get("design_iterations") or []
     if isinstance(iterations, list) and iterations:
-        optimization_blocks.append(("caption", "表 6-1 准则驱动设计迭代与 VSPAERO 复算"))
+        optimization_blocks.append(("caption", "表 10-2 准则驱动设计迭代与 VSPAERO 复算"))
         optimization_blocks.append(("table", *_design_iterations_table(iterations)))
     blocks["{%OPTIMIZATION%}"] = optimization_blocks
 
-    # 7 结论
+    # 7 结论（严格受 design_decision 与实算数据门控，禁止无数据/不可行时硬写“合理”）
+    feas_status = str(decision.get("feasibility_status") or "") if decision else ""
     conclusions: list[str] = [
         f"完成 {mtow} kg 级{design.get('configuration_label', '')}无人机的参数化设计与气动分析。",
         f"机翼面积 {_num(data.get('geometry', {}).get('sizing', {}).get('area_m2'), 3)} m²，"
         f"翼展 {_num(data.get('geometry', {}).get('wing', {}).get('span_m'), 2)} m，"
         f"展弦比 {_num(data.get('geometry', {}).get('sizing', {}).get('aspect_ratio'), 2)}。",
-        f"最大升阻比 (L/D)max={_num(aero.get('ld_max'), 2)}，"
-        f"失速特性与升力线斜率结果合理。",
     ]
-    if static_margin is not None:
+    if aero.get("ld_max") is not None:
+        if feas_status.startswith("infeasible"):
+            aero_verdict = "但存在显式硬约束未满足（详见可靠设计状态与未通过准则表），需按诊断建议进一步迭代修正。"
+        elif feas_status == "unknown":
+            aero_verdict = "当前部分关键指标或硬约束缺乏完整证据，结论仅供概念级诊断参考。"
+        else:
+            aero_verdict = "气动升阻特性与升力线斜率处于常规物理范围。"
+        conclusions.append(f"最大升阻比 (L/D)max={_num(aero.get('ld_max'), 2)}，{aero_verdict}")
+    else:
+        conclusions.append("本次运行未获得有效 VSPAERO 极曲线结果，气动特性需重新计算验证。")
+    if _is_number(static_margin):
         conclusions.append(
             f"静稳定裕度 SM={_num(float(static_margin) * 100.0, 2)}% MAC，"
             f"焦点位于 Xnp={_num(stability.get('neutral_point_m'), 3)} m。")
     if cruise.get("ld_cruise") is not None:
+        visc_tail = (
+            f"（含全机粘性阻力估算巡航 L/D≈{_num(cruise.get('ld_cruise_viscous_est'), 2)}"
+            + (f"、需用功率约 {_num(cruise.get('power_required_viscous_kw'), 2)} kW" if cruise.get("power_required_viscous_kw") is not None else "")
+            + "）"
+            if cruise.get("ld_cruise_viscous_est") is not None else ""
+        )
         conclusions.append(
-            f"巡航状态 L/D={_num(cruise.get('ld_cruise'), 2)}，"
-            f"需用功率约 {_num(cruise.get('power_required_kw'), 2)} kW。")
+            f"巡航状态无粘 L/D={_num(cruise.get('ld_cruise'), 2)}，"
+            f"理论需用功率约 {_num(cruise.get('power_required_kw'), 2)} kW{visc_tail}。")
     if ga_meta.get("history"):
         baseline_meta = _as_dict(optimization.get("baseline"))
         best_meta = _as_dict(optimization.get("best"))
-        conclusions.append(
-            f"遗传算法经过 {len(ga_meta.get('history') or [])} 代、"
-            f"{ga_meta.get('evaluation_count', '—')} 次真实 VSPAERO 评估，"
-            f"巡航升阻比由基线 {_num(baseline_meta.get('cruise_ld', baseline_meta.get('ld_cruise')), 2)} "
-            f"提升至最优 "
-            f"{_num(best_meta.get('cruise_ld', best_meta.get('ld_cruise')), 2)}。")
+        obj_code = str(ga_meta.get("objective") or optimization.get("objective") or "max_ld")
+        obj_label = str(ga_meta.get("objective_label") or {
+            "max_ld": "巡航升阻比",
+            "max_endurance": "续航因子 CL^1.5/CD",
+            "max_climb": "爬升综合因子",
+            "max_cl": "最大升力系数",
+            "min_cd": "巡航阻力系数",
+        }.get(obj_code, obj_code))
+        base_ld = baseline_meta.get("cruise_ld", baseline_meta.get("ld_cruise"))
+        best_ld = best_meta.get("cruise_ld", best_meta.get("ld_cruise"))
+        base_obj = baseline_meta.get("objective_value") if obj_code != "max_ld" else base_ld
+        best_obj = best_meta.get("objective_value") if obj_code != "max_ld" else best_ld
+        if _is_number(base_obj) and _is_number(best_obj):
+            if float(best_obj) > float(base_obj) + 1e-6:
+                trend = "提升至"
+            elif float(best_obj) < float(base_obj) - 1e-6:
+                trend = "调整为（低于基线）"
+            else:
+                trend = "保持在"
+            conclusions.append(
+                f"遗传算法经过 {len(ga_meta.get('history') or [])} 代、"
+                f"{ga_meta.get('evaluation_count', '—')} 次真实 VSPAERO 评估，"
+                f"目标「{obj_label}」由基线 {_num(base_obj, 3)} {trend}最优 {_num(best_obj, 3)}"
+                + (f"（巡航 L/D: {_num(base_ld, 2)} → {_num(best_ld, 2)}）。"
+                   if obj_code != "max_ld" and _is_number(base_ld) and _is_number(best_ld) else "。"))
+        else:
+            conclusions.append(
+                f"遗传算法经过 {len(ga_meta.get('history') or [])} 代、"
+                f"{ga_meta.get('evaluation_count', '—')} 次真实 VSPAERO 评估（目标：{obj_label}）。")
     conclusions.extend([
         "建议后续结合结构质量分布细化重心包线，并开展纵向/横航向操纵性与配平计算。",
-        "VSPAERO 结果基于 VLM 薄面假设，未计入粘性分离与机身干扰，工程应用前需与 CFD/风洞数据校核。",
+        "VSPAERO 结果基于 VLM 薄面假设，未计入粘性分离与复杂干涉，工程应用前需与 CFD/风洞数据校核。",
     ])
     blocks["{%CONCLUSIONS%}"] = [("bullet", item, 10.5, "left", SONG, False)
                                   for item in conclusions]
@@ -1125,7 +1412,8 @@ def build_blocks(data: dict[str, Any], figures: dict[str, str],
     blocks["{%FILES%}"] = [("table", *_files_table(files))] if files else [
         ("para", "本次运行未记录输出文件清单。", 10.5, "justify", SONG, False)]
     limitations = data.get("limitations") or [
-        "气动分析采用 VSPAERO VLM 薄面方法，机身按厚体处理、不参与升力面计算；",
+        ("气动分析采用 VSPAERO VLM 薄面方法，机身按厚体处理、不参与升力面计算；"
+         if has_fuselage else "气动分析采用 VSPAERO VLM 薄面方法（无独立机身飞翼构型）；"),
         "未考虑螺旋桨滑流、粘性分离与结构弹性影响；",
         "质量分解与重心位置为工程估算，需结构/重量专业复核。",
     ]
@@ -1184,21 +1472,51 @@ def _apply_block(doc: Document, paragraph: Paragraph, block: tuple) -> None:
         raise ValueError(f"未知内容块类型: {kind}")
 
 
+def _save_docx_safely(doc: Document, output_path: Path, logger: Any = None) -> Path:
+    """原子保存 Word 报告；若原文件被 Word 占用导致 PermissionError，回退到带时间戳的新文件名。"""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.parent / f".{output_path.stem}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp.docx"
+    try:
+        doc.save(str(tmp_path))
+        try:
+            os.replace(tmp_path, output_path)
+            return output_path
+        except PermissionError:
+            stamp = time.strftime("%H%M%S")
+            fallback = output_path.parent / f"{output_path.stem}_{stamp}.docx"
+            idx = 1
+            while fallback.exists():
+                fallback = output_path.parent / f"{output_path.stem}_{stamp}_{idx}.docx"
+                idx += 1
+            os.replace(tmp_path, fallback)
+            if logger is not None:
+                logger.warn(f"报告文件被占用（可能已在 Word 中打开），已改存为: {fallback.name}")
+            return fallback
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def _fill_template(template_path: Path, output_path: Path,
                    data: dict[str, Any], blocks: dict[str, list[tuple]],
-                   logger: Any = None) -> bool:
-    """按占位符填充模板；返回是否成功。"""
+                   logger: Any = None) -> Path | None:
+    """按占位符填充模板；成功返回实际保存路径，失败返回 None。"""
     try:
         doc = Document(str(template_path))
     except Exception as exc:
         if logger is not None:
             logger.warn(f"打开报告模板失败: {exc}")
-        return False
+        return None
     title = str(data.get("title") or "")
     setup_page(doc, header_text=title)
     date_text = datetime.now().strftime("%Y 年 %m 月 %d 日")
     # 先替换简单文本占位符
-    for key, value in (("{%DATE%}", date_text), ("{%MODEL%}", "OpenVSP 3.51.3 + VSPAERO"),
+    vsp_ver_raw = str(_as_dict(data.get("geometry")).get("openvsp_version") or "OpenVSP 3.51.3").strip()
+    tool_banner = vsp_ver_raw if "VSPAERO" in vsp_ver_raw else f"{vsp_ver_raw} + VSPAERO"
+    for key, value in (("{%DATE%}", date_text), ("{%MODEL%}", tool_banner),
                        ("{%TITLE_SHORT%}", title)):
         _replace_placeholder_text(doc, key, value)
     # 再处理内容块
@@ -1215,20 +1533,21 @@ def _fill_template(template_path: Path, output_path: Path,
         parent = target._p.getparent()
         if parent is not None:
             parent.remove(target._p)
-    # 清理剩余未填充占位符（避免报告出现 {%...%}）
+    # 仅剥离残留占位符标记本身，不误删同段其他正文内容
+    placeholder_re = re.compile(r"\{%[A-Z0-9_]+%\}")
     for paragraph in list(doc.paragraphs):
         if "{%" in paragraph.text and "%}" in paragraph.text:
-            for run in list(paragraph.runs):
-                run.text = ""
-            if paragraph.runs:
-                paragraph.runs[0].text = ""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(output_path))
-    return True
+            cleaned = placeholder_re.sub("", paragraph.text)
+            if cleaned != paragraph.text:
+                for run in list(paragraph.runs):
+                    run.text = ""
+                if paragraph.runs:
+                    paragraph.runs[0].text = cleaned
+    return _save_docx_safely(doc, output_path, logger=logger)
 
 
 def _build_from_scratch(output_path: Path, data: dict[str, Any],
-                        blocks: dict[str, list[tuple]], logger: Any = None) -> None:
+                        blocks: dict[str, list[tuple]], logger: Any = None) -> Path:
     """模板缺失时的降级路径：按同样样式从头生成文档。"""
     doc = Document()
     title = str(data.get("title") or data.get("design", {}).get("name") or "设计报告")
@@ -1245,7 +1564,9 @@ def _build_from_scratch(output_path: Path, data: dict[str, Any],
         doc.add_paragraph()
     meta = doc.add_paragraph()
     meta.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    set_font(meta.add_run(f"设计工具：OpenVSP 3.51.3 + VSPAERO\n"
+    vsp_ver_raw = str(_as_dict(data.get("geometry")).get("openvsp_version") or "OpenVSP 3.51.3").strip()
+    tool_banner = vsp_ver_raw if "VSPAERO" in vsp_ver_raw else f"{vsp_ver_raw} + VSPAERO"
+    set_font(meta.add_run(f"设计工具：{tool_banner}\n"
                           f"报告日期：{datetime.now().strftime('%Y 年 %m 月 %d 日')}"),
              size=11, east=SONG)
     doc.add_page_break()
@@ -1275,8 +1596,7 @@ def _build_from_scratch(output_path: Path, data: dict[str, Any],
         set_font(caption.add_run("已知限制"), size=11.5, east=HEI, bold=True)
         for block in blocks["{%LIMITATIONS%}"]:
             _append_block_at_end(doc, block)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(output_path))
+    return _save_docx_safely(doc, output_path, logger=logger)
 
 
 def _append_block_at_end(doc: Document, block: tuple) -> None:
@@ -1375,17 +1695,26 @@ def generate_report(output_dir: Any = None, template: Any = None,
     if ga_meta.get("history"):
         figures.update(generate_ga_convergence_figure(
             ga_meta.get("history"), figures_dir, logger=logger))
+    dyn_meta = _as_dict(normalized.get("dynamic_stability"))
+    if dyn_meta.get("ok") and dyn_meta.get("modes"):
+        try:
+            from .dynamic_stability import generate_dynamics_figures
+            figures.update(generate_dynamics_figures(dyn_meta, figures_dir, logger=logger))
+        except Exception as exc:
+            if logger is not None:
+                logger.warn(f"生成动稳定性插图失败（忽略）: {exc}")
     blocks = build_blocks(normalized, figures, logger=logger)
 
     if template and Path(str(template)).is_file():
-        if _fill_template(Path(str(template)), output, normalized, blocks, logger=logger):
-            return str(output)
+        saved = _fill_template(Path(str(template)), output, normalized, blocks, logger=logger)
+        if saved is not None:
+            return str(saved)
         if logger is not None:
             logger.warn("模板填充失败，改用从头生成报告")
     if logger is not None:
         logger.warn("未找到可用的报告模板，按内置样式从头生成")
-    _build_from_scratch(output, normalized, blocks, logger=logger)
-    return str(output)
+    saved = _build_from_scratch(output, normalized, blocks, logger=logger)
+    return str(saved)
 
 
 # 兼容别名：MCP 服务器按顺序尝试以下名称

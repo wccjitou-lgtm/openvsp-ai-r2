@@ -31,7 +31,7 @@ DSH（DeepSeek Harness）等支持 MCP 的客户端安装/调用。
 | `OPENVSP_PYTHONPATH` | OpenVSP Python API 目录（可选，默认自动探测） | `<root>\python` |
 
 > R2 便携包已包含 `<root>\python\openvsp`（OpenVSP Python API，cp313）；服务器会自动搜索
-> `OPENVSP_PYTHONPATH`、`<OPENVSP_ROOT>\python`、`<OPENVSP_ROOT>\python`。
+> `OPENVSP_PYTHONPATH`、`<OPENVSP_ROOT>\python`、`D:\Zcoding\OpenVSP-3.51.3-zh-CN-r2\python`。
 
 ## 3. 启动
 

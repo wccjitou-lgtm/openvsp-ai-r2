@@ -1,16 +1,15 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """M0 baseline manifest: hash app source, tests, docs and selected environment facts."""
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import platform
 import sys
 from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(r"D:\Zcoding\OpenVSP-R2")
 OUT = ROOT / "validation" / "reliable_design_v2" / "M0"
 PATHS = [
     ROOT / "ai" / "ai_design",
@@ -54,7 +53,7 @@ def main() -> None:
             "python_executable": sys.executable,
             "python_version": sys.version,
         },
-        "openvsp_root": os.environ.get("OPENVSP_ROOT", ""),
+        "openvsp_root": r"D:\Zcoding\OpenVSP-3.51.3-win64",
         "openvsp_version": "3.51.3",
         "file_count": len(files),
         "files": files,

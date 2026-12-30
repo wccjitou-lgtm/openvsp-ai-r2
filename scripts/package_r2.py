@@ -1,39 +1,63 @@
-"""Build the OpenVSP 3.51.3-zh-CN R2 portable distribution.
+"""Build the OpenVSP AI V3.1 portable distribution.
 
 Inputs:
   - R1 installed payload (baseline app files)
-  - newly built vsp.exe (with AI menu/dialog)
-  - R2 ai/ + mcp/ + docs/ + patches/
+  - newly built vsp.exe from scripts/build_r2_gui.ps1
+  - V3.1 ai/ + mcp/ + docs/ + patches/
 
 Output:
-  - dist/OpenVSP-3.51.3-zh-CN-r2/ (portable folder)
-  - dist/OpenVSP-3.51.3-zh-CN-r2-Portable.zip
-  - dist/OpenVSP-3.51.3-zh-CN-r2-Portable.zip.sha256
+  - dist/OpenVSP-AI-V3.1/ (portable folder)
+  - corresponding -Portable.zip and SHA-256
 """
+import difflib
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
-R2 = Path(r"D:\Zcoding\OpenVSP-R2")
+R2 = Path(__file__).resolve().parents[1]
 SRC = Path(r"D:\Zcoding\OpenVSP-3.51.3-win64\work\OpenVSP-3.51.3-src")
 BASE_PAYLOAD = SRC / "work" / "windows-package" / "candidate03" / "payload"
 PY_API_SRC = Path(r"D:\Zcoding\OpenVSP-3.51.3-win64\python")
-NEW_EXE = SRC / "build" / "vsp" / "src" / "vsp" / "Release" / "vsp.exe"
+NEW_EXE = R2 / "work" / "v3.1-build" / "vsp.exe"
+NEW_VIEWER = SRC / "build" / "vsp" / "src" / "vsp_aero" / "Viewer" / "Release" / "vspviewer.exe"
+APP_NAME = "OpenVSP AI V3.1"
+VERSION = "V3.1"
+DIST_NAME = "OpenVSP-AI-V3.1"
+OVERLAY = R2 / "patches" / "source-changes"
+PATCH_NAME = "v3.1-ui.patch"
+BUILD_DATE = datetime.now().strftime("%Y-%m-%d")
 DIST = R2 / "dist"
-STAGE = DIST / "OpenVSP-3.51.3-zh-CN-r2"
-ZIP_BASE = DIST / "OpenVSP-3.51.3-zh-CN-r2-Portable"
-VERSION = "3.51.3-zh-CN-r2"
-BUILD_DATE = "2026-11-01"
+STAGE = DIST / DIST_NAME
+ZIP_BASE = DIST / f"{DIST_NAME}-Portable"
 
 IGNORE = shutil.ignore_patterns(
     "__pycache__", "*.pyc", "*.pyo", "_scratch", ".pytest_cache",
     "*.pdb", "*.ilk", "*.obj", "*.lib", "*.exp",
     "offline_run", "*.log", "workspace", "*.tmp",
     "runs", "pdf_pages", "opt_plan_pages", "outputs", "data", "tests",
+)
+
+IGNORE_KEEP_TESTS = shutil.ignore_patterns(
+    "__pycache__", "*.pyc", "*.pyo", "_scratch", ".pytest_cache",
+    "*.pdb", "*.ilk", "*.obj", "*.lib", "*.exp",
+    "offline_run", "*.log", "workspace", "*.tmp",
+    "runs", "pdf_pages", "opt_plan_pages", "outputs", "data",
+)
+
+IGNORE_DOCS = shutil.ignore_patterns(
+    "__pycache__", "*.pyc", "*.pyo", "_scratch", ".pytest_cache",
+    "_qa", "pdf_pages", "opt_plan_pages", "*.tmp", "*.log",
+)
+
+IGNORE_VALIDATION = shutil.ignore_patterns(
+    "__pycache__", "*.pyc", "*.pyo", "_scratch", ".pytest_cache",
+    "*.adb", "*.stl", "*.history", "*.vspgeom", "*.vkey", "*.csf",
+    "*.tri", "*.fem", "*.log", "*.tmp", "runs", "outputs",
 )
 
 
@@ -45,16 +69,40 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def copy_tree(src: Path, dst: Path) -> None:
+def copy_tree(src: Path, dst: Path, *, ignore=IGNORE) -> None:
     if not src.is_dir():
         print("WARN missing directory:", src)
         return
-    shutil.copytree(src, dst, dirs_exist_ok=True, ignore=IGNORE)
+    shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
 
 
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def source_patch() -> str:
+    """Keep base localization changes, but diff our overlay (including new files) against HEAD."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(SRC), *args], check=True, capture_output=True,
+                              text=True, encoding="utf-8").stdout
+
+    paths = (OVERLAY / "MANIFEST.txt").read_text(encoding="utf-8").splitlines()
+    tracked = set(git("ls-files", "--", *paths).splitlines())
+    parts = [git("diff", "--no-ext-diff", "HEAD", "--", "src/gui_and_draw", "src/vsp",
+                 *(f":(exclude){p}" for p in paths))]
+    for path in paths:
+        old = git("show", f"HEAD:{path}") if path in tracked else ""
+        new = (OVERLAY / path).read_text(encoding="utf-8")
+        if old == new:
+            continue
+        parts.append(f"diff --git a/{path} b/{path}\n")
+        if path not in tracked:
+            parts.append("new file mode 100644\n")
+        for line in difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                         f"a/{path}" if path in tracked else "/dev/null", f"b/{path}"):
+            parts.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
+    return "".join(parts)
 
 
 def main() -> int:
@@ -64,16 +112,26 @@ def main() -> int:
     if not NEW_EXE.is_file():
         print("ERROR: new vsp.exe not found:", NEW_EXE)
         return 2
+    if not NEW_VIEWER.is_file():
+        print("ERROR: new vspviewer.exe not found:", NEW_VIEWER)
+        return 2
 
-    if STAGE.exists():
-        shutil.rmtree(STAGE)
+    exe_bytes = NEW_EXE.read_bytes()
+    if VERSION.encode("utf-16-le") not in exe_bytes or APP_NAME.encode("utf-16-le") not in exe_bytes:
+        print("ERROR: unexpected vsp.exe version/name; run scripts/build_r2_gui.ps1 first")
+        return 2
+    if STAGE.exists() or Path(f"{ZIP_BASE}.zip").exists():
+        print("ERROR: output already exists; archive the current build before repackaging")
+        return 2
+    patch = source_patch()
     DIST.mkdir(parents=True, exist_ok=True)
 
     print("1) copy R1 payload ->", STAGE)
     shutil.copytree(BASE_PAYLOAD, STAGE, dirs_exist_ok=True)
 
-    print("2) overwrite vsp.exe")
+    print("2) overwrite vsp.exe / vspviewer.exe")
     shutil.copy2(NEW_EXE, STAGE / "vsp.exe")
+    shutil.copy2(NEW_VIEWER, STAGE / "vspviewer.exe")
 
     print("2b) add OpenVSP Python API (needed by AI backend)")
     if PY_API_SRC.is_dir():
@@ -88,64 +146,140 @@ def main() -> int:
         # vspviewer.exe + vsploads.exe in python/openvsp/openvsp; keep those small
         # copies so GetVSPAEROPath() and MCP solvers work from the portable package.
         api_bin_dir = PY_API_SRC / "openvsp" / "openvsp"
-        for exe_name in ("vspaero.exe", "vspviewer.exe", "vsploads.exe"):
+        for exe_name in ("vspaero.exe", "vsploads.exe"):
             exe_src = api_bin_dir / exe_name
             if exe_src.is_file():
                 shutil.copy2(exe_src, STAGE / "python" / "openvsp" / "openvsp" / exe_name)
+        # Keep the bundled Python API/viewer consistent with the fixed GUI build.
+        shutil.copy2(NEW_VIEWER, STAGE / "python" / "openvsp" / "openvsp" / "vspviewer.exe")
+
+        # H05: patch openvsp/__init__.py setup_vspaero_path() so non-ASCII install dirs
+        # stage VSPAERO binaries into a pure-ASCII cache dir instead of failing/crashing.
+        init_py = STAGE / "python" / "openvsp" / "openvsp" / "__init__.py"
+        if init_py.is_file():
+            init_txt = init_py.read_text(encoding="utf-8")
+            old_setup = (
+                "def setup_vspaero_path():\n"
+                "    base_dir = os.path.dirname(__file__)\n"
+                "    if  CheckForVSPAERO( base_dir ):\n"
+                "        SetVSPAEROPath( base_dir )"
+            )
+            new_setup = (
+                "def setup_vspaero_path():\n"
+                "    base_dir = os.path.dirname(__file__)\n"
+                "    if base_dir.isascii():\n"
+                "        if CheckForVSPAERO(base_dir):\n"
+                "            SetVSPAEROPath(base_dir)\n"
+                "        return\n"
+                "    import hashlib, shutil, tempfile\n"
+                "    roots = []\n"
+                "    tmp = tempfile.gettempdir()\n"
+                "    if tmp.isascii():\n"
+                "        roots.append(tmp)\n"
+                "    for env_k in ('PUBLIC', 'ProgramData'):\n"
+                "        val = os.environ.get(env_k, '')\n"
+                "        if val and val.isascii():\n"
+                "            roots.append(val)\n"
+                "    roots.append(r'C:\\\\Temp')\n"
+                "    tag = hashlib.sha256(base_dir.encode('utf-8')).hexdigest()[:10]\n"
+                "    for r in roots:\n"
+                "        try:\n"
+                "            dst = os.path.join(r, 'openvsp_vspaero_bin', tag)\n"
+                "            os.makedirs(dst, exist_ok=True)\n"
+                "            for name in ('vspaero.exe', 'vspviewer.exe', 'vsploads.exe'):\n"
+                "                src_f = os.path.join(base_dir, name)\n"
+                "                dst_f = os.path.join(dst, name)\n"
+                "                if os.path.isfile(src_f):\n"
+                "                    if (not os.path.isfile(dst_f)\n"
+                "                            or os.path.getsize(dst_f) != os.path.getsize(src_f)\n"
+                "                            or int(os.path.getmtime(dst_f)) != int(os.path.getmtime(src_f))):\n"
+                "                        shutil.copy2(src_f, dst_f)\n"
+                "            if dst.isascii() and CheckForVSPAERO(dst):\n"
+                "                SetVSPAEROPath(dst)\n"
+                "                return\n"
+                "        except OSError:\n"
+                "            continue"
+            )
+            init_norm = init_txt.replace("\r\n", "\n")
+            if old_setup in init_norm:
+                init_py.write_text(init_norm.replace(old_setup, new_setup), encoding="utf-8", newline="\n")
+            else:
+                print("WARN: setup_vspaero_path block not found in", init_py)
+
+        # C03: fix NumPy 2.x scalar conversion in vsp_airfoils.py (kulfanAirfoil)
+        vsp_af_py = STAGE / "python" / "vsp_airfoils" / "vsp_airfoils" / "vsp_airfoils.py"
+        if vsp_af_py.is_file():
+            af_txt = vsp_af_py.read_text(encoding="utf-8").replace("\r\n", "\n")
+            af_txt_new = af_txt.replace(
+                "x[i] = 0.5 * (cos(zeta[i]) + 1)",
+                "x[i] = 0.5 * (cos(float(np.asarray(zeta[i]).item())) + 1)",
+            ).replace(
+                "xl[i] = x[i]  # Lower surface x-coordinates",
+                "xl[i] = float(np.asarray(x[i]).item())  # Lower surface x-coordinates",
+            ).replace(
+                "xu[i] = x[i + center_loc]  # Upper surface x-coordinates",
+                "xu[i] = float(np.asarray(x[i + center_loc]).item())  # Upper surface x-coordinates",
+            )
+            if af_txt_new != af_txt:
+                vsp_af_py.write_text(af_txt_new, encoding="utf-8", newline="\n")
+            else:
+                print("WARN: kulfanAirfoil scalar lines not found in", vsp_af_py)
     else:
         print("WARN Python API source missing:", PY_API_SRC)
 
+    # C05: overlay patched native .vspscript samples
+    patched_scripts = R2 / "patches" / "scripts"
+    if patched_scripts.is_dir():
+        stage_scripts = STAGE / "scripts"
+        stage_scripts.mkdir(parents=True, exist_ok=True)
+        for sp in patched_scripts.glob("*.vspscript"):
+            shutil.copy2(sp, stage_scripts / sp.name)
+
     print("3) add ai/ mcp/ docs/ patches/")
     copy_tree(R2 / "ai", STAGE / "ai")
-    copy_tree(R2 / "mcp", STAGE / "mcp")
-    copy_tree(R2 / "docs", STAGE / "docs")
-    # 发布包只带可复用、轻量的验证证据；审查原始日志/大型审计目录不进入便携包
+    copy_tree(R2 / "mcp", STAGE / "mcp", ignore=IGNORE_KEEP_TESTS)
+    copy_tree(R2 / "docs", STAGE / "docs", ignore=IGNORE_DOCS)
+    # 发布包只带轻量验证摘要（剔除 docs/_qa 截图与 validation 大体积 .adb/.stl 产物）
     VALIDATION_KEEP = ("reliable_design_v2", "layouts", "fuselage_styles",
                        "airfoil_auto_test")
     validate_stage = STAGE / "validation"
     validate_stage.mkdir(parents=True, exist_ok=True)
     for name in VALIDATION_KEEP:
-        copy_tree(R2 / "validation" / name, validate_stage / name)
+        copy_tree(R2 / "validation" / name, validate_stage / name, ignore=IGNORE_VALIDATION)
     (STAGE / "patches").mkdir(exist_ok=True)
+    for patch_name in ("fltk-1.4.2-font-enum-stack-overflow.patch",
+                       "gui-language-safe-font-enum.patch"):
+        patch_source = R2 / "patches" / patch_name
+        if patch_source.is_file():
+            shutil.copy2(patch_source, STAGE / "patches" / patch_name)
 
-    # source changes snapshot
-    src_changes = STAGE / "patches" / "source-changes"
-    for rel in ("src/gui_and_draw/AIDesignWindow.h",
-                "src/gui_and_draw/AIDesignWindow.cpp",
-                "src/gui_and_draw/MainVSPScreen.h",
-                "src/gui_and_draw/MainVSPScreen.cpp",
-                "src/gui_and_draw/CMakeLists.txt"):
-        source = SRC / rel
-        target = src_changes / rel
-        if source.is_file():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-
-    try:
-        patch = subprocess.run(
-            ["git", "-C", str(SRC), "diff", "--", "src/gui_and_draw"],
-            check=True, capture_output=True, text=True, encoding="utf-8",
-            errors="replace").stdout
-        write_text(STAGE / "patches" / "r2-ui.patch", patch)
-    except Exception as exc:  # pragma: no cover - optional
-        print("WARN git diff failed:", exc)
+    copy_tree(OVERLAY, STAGE / "patches" / "source-changes", ignore=IGNORE_KEEP_TESTS)
+    write_text(STAGE / "patches" / PATCH_NAME, patch)
+    write_text(R2 / "patches" / PATCH_NAME, patch)
 
     # root-level docs / scripts
     print("4) write README / version / setup scripts")
     write_text(STAGE / "README-R2-zh-CN.txt", README_R2)
-    write_text(STAGE / "VERSION-R2.txt", json.dumps({
-        "product": f"OpenVSP-{VERSION}",
+    shutil.copy2(R2 / "README.md", STAGE / "README.md")
+    version_meta = {
+        "product": APP_NAME,
+        "version": VERSION,
         "base": "OpenVSP 3.51.3-zh-CN-r1",
         "date": BUILD_DATE,
         "changes": [
-            "AI 设计模块（FLTK 菜单/对话框 + WinHTTP 模型列表 + DPAPI 密钥 + Python 后端）",
-            "内置设计报告模板与自动报告生成",
-            "OpenVSP MCP 服务器（stdio legacy 2025-11-25）",
-            "R2 文档、源码补丁、便携打包",
+            "V3.1：软件名称与版本号统一更新为 OpenVSP AI V3.1 / V3.1（基于 R3 全部修复构建，详见 docs/30、docs/31）。",
+            "B01-B04：修复螺旋桨“不小于”反向解析、整机硬约束/冲突聚合与报告操作符、翼型设计迎角单点补算与排名校验、发散滚转特征根与时程方程一致。",
+            "H01-H08：修复 GA tail_scale 双重相乘、连续修改 spec 丢失、螺旋桨马赫数海拔继承、后缘襟翼折返自交及导出一致、MCP 中文路径 ASCII 暂存、MCP 返回最终 model 路径、极线非有限附属列置空保留主指标、未修改窗口关闭覆盖并发配置。",
+            "C01-C06：独立 AppId 与严格注册表环境变量归属保护、内置 Python degen_geom/utilities 路径与 MCP 提示修正、vsp_airfoils NumPy 2.x 兼容、移除不存在的 stlb 导出格式、修复 5 个原生样例脚本、更新 UI 截图脚本与 MCP 测试超时清理。",
         ],
         "python_api_bundled": (STAGE / "python" / "openvsp" / "openvsp" / "_vsp.pyd").is_file(),
         "vsp_exe_sha256": sha256(STAGE / "vsp.exe"),
-    }, ensure_ascii=False, indent=2))
+        "vspviewer_exe_sha256": sha256(STAGE / "vspviewer.exe"),
+        "ai_agent_sha256": sha256(STAGE / "ai" / "ai_design_agent.py"),
+        "mcp_server_sha256": sha256(STAGE / "mcp" / "openvsp_mcp_server.py"),
+    }
+    write_text(STAGE / "VERSION-R2.txt", json.dumps(version_meta, ensure_ascii=False, indent=2))
+    write_text(STAGE / "package-manifest.json", json.dumps(version_meta, ensure_ascii=False, indent=2))
 
     if (R2 / "docs" / "02-AI设计模块使用说明.md").is_file():
         shutil.copy2(R2 / "docs" / "02-AI设计模块使用说明.md",
@@ -160,74 +294,82 @@ def main() -> int:
     r1_text = modifications.read_text(encoding="utf-8", errors="replace") if modifications.is_file() else ""
     write_text(modifications, r1_text.rstrip() + "\n\n" + MODIFICATIONS_R2)
 
+    notices = STAGE / "THIRD-PARTY-NOTICES.txt"
+    notices_text = notices.read_text(encoding="utf-8", errors="replace") if notices.is_file() else ""
+    if "XFOIL 6.99" not in notices_text:
+        xfoil_notice = (
+            "\n\nXFOIL 6.99 (ai/vendor/xfoil/xfoil.exe)\n"
+            "  Author: Mark Drela & Harold Youngren (MIT)\n"
+            "  License: GNU General Public License v2 (GPL-2.0)\n"
+            "  Full license & source offer: ai/vendor/xfoil/LICENSE_XFOIL_GPL2.txt\n"
+            "  Upstream source: https://web.mit.edu/drela/Public/web/xfoil/\n"
+        )
+        write_text(notices, (notices_text.rstrip() + xfoil_notice).lstrip() + "\n")
+
     print("5) zip ->", ZIP_BASE)
     zip_path = Path(str(ZIP_BASE) + ".zip")
-    if zip_path.exists():
-        zip_path.unlink()
     shutil.make_archive(str(ZIP_BASE), "zip", root_dir=str(DIST),
                         base_dir=STAGE.name)
     digest = sha256(zip_path)
-    write_text(DIST / "OpenVSP-3.51.3-zh-CN-r2-Portable.zip.sha256",
-               digest + "  OpenVSP-3.51.3-zh-CN-r2-Portable.zip\n")
+    zip_name = f"{DIST_NAME}-Portable.zip"
+    write_text(DIST / f"{zip_name}.sha256", f"{digest}  {zip_name}\n")
     size = zip_path.stat().st_size
     print(f"OK  {zip_path}  {size/1024/1024:.1f} MB  sha256={digest}")
     return 0
 
 
-README_R2 = """OpenVSP 3.51.3-zh-CN R2（便携版）
-================================
+README_R2 = r"""OpenVSP AI V3.1（便携版）
+==========================
 
 一、这是什么
-  R2 在 R1 汉化版基础上新增：
-    1. OpenVSP 主界面菜单栏“AI辅助 → AI 设计...”模块：
-       - DeepSeek / GLM（智谱）/ Kimi（月之暗面）/ GPT（OpenAI）/ 自定义
-       - 输入请求地址与 API Key，拉取模型列表（失败时回退内置清单，支持手填）
-       - 上传 Word/PDF/Excel/TXT 等技术文档，AI 解析技术参数/设备选型并与需求合并
-       - 上传 .vsp3 案例作为基线，AI 按需求修改/优化，GA 优先以案例为基线
-       - API Key 按服务商分别 DPAPI 加密保存，切换自动载入并实际调用模型验证
-       - AI 面板“MCP调用”按钮：一键查看/复制 Codex、Claude Code、Kimi、ZCode、DSH 安装教程，Agent 自动配置 MCP
-       - 自然语言需求 → 自动驱动 OpenVSP 建模 → VSPAERO 计算 → 优化 → Word 设计报告
-       - 遗传算法优化（按工况优化几何）与“导入OpenVSP”回导 OpenVSP 编辑
-       - API Key 使用 Windows DPAPI 加密保存在本机，不写入任务配置
-    2. 内置 AI 设计后端（ai/）与 Word 报告模板（ai/templates/）
-    3. OpenVSP MCP 服务器（mcp/），可被 Claude Desktop / Cursor / DSH 等直接调用
-    4. R2 文档（docs/）、源码补丁（patches/）
+  OpenVSP AI V3.1（基于 OpenVSP 3.51.3 简体中文版与 R3 全部审查修复构建，详见 docs/30、docs/31）：
+    - B01：螺旋桨“不小于/不要小于”等下限语义与最长完整词匹配修复；
+    - B02：整机全部显式硬约束、运算符与已知冲突纳入最终判定，Word 报告按真实操作符展示；
+    - B03：翼型设计迎角超扫角范围时单独补算，未收敛标为缺失，禁止用边界点冒充或混排；
+    - B04：滚转模态时程积分使用有符号特征根，发散模态如实发散并标注告警；
+    - H01-H08：修复 GA 尾翼双重缩放、连续修改字段丢失、螺旋桨马赫数海拔继承、襟翼自交与导出一致、MCP 中文路径与返回文件及极线非有限附属列、未修改窗口关闭覆盖并发配置；
+    - C01-C06：安装器 V3.1 独立 AppId 与严格环境变量归属保护、内置 Python 路径完善、vsp_airfoils NumPy 2.x 修复、stlb 清单对齐、原生脚本修复、测试脚本加固。
+    4. V3.1 文档（docs/）、源码补丁（patches/v3.1-ui.patch 与 patches/source-changes/）
 
 二、快速开始
-  1. 运行 vsp.exe，菜单栏打开“AI辅助 → AI 设计...”
-  2. 选择服务商，填写 API Key，点“获取模型列表”
-  3. 输入设计需求，点“开始设计”
-  4. 完成后点“打开设计报告”（报告位于 文档\\OpenVSP-R2\\designs\\<时间戳>\\）
+  1. 解压到任意英文或中文路径，直接运行 vsp.exe（无需配置 OPENVSP_ROOT 环境变量）
+  2. 菜单栏打开“AI辅助 → AI 设计...”
+  3. 选择服务商，填写 API Key，点“获取模型列表”
+  4. 输入设计需求，点“开始设计”
+  5. 完成后点“打开设计报告”（报告位于 文档\OpenVSP-R2\designs\<时间戳>\）
 
 三、AI 后端 Python 依赖
-  首次使用可双击 setup_ai_env.bat 安装依赖（numpy / python-docx / matplotlib）。
-  需要 Python 3.13.x（随包 OpenVSP Python API 为 cp313 构建）；
-  也可临时设置环境变量 OPENVSP_AI_PYTHON 指向 Python 3.13 的 python.exe。
-  本便携包已包含 OpenVSP Python API（python\openvsp，不含 vspaero.exe 副本）和内置 Python 3.13。
+  本便携包已内置 Python 3.13（ai\python\python.exe）、完整依赖及 OpenVSP Python API（python\openvsp），开箱即用。
+  如需检查或使用系统 Python 3.13，可双击 setup_ai_env.bat。
 
 四、无 Key / 离线
   未填写 API Key 时选择“离线运行”，使用内置规则设计流程，仍可生成模型、VSPAERO 结果与报告。
+  使用自定义本机模型时，可填写 localhost、127.0.0.1 或 [::1] 的服务地址和模型名，无需云端 Key。
 
 五、MCP 服务器
   见 MCP服务器使用说明.md；自测：
-    cd mcp
-    python tests\\test_stdio.py
+    ai\python\python.exe mcp\tests\test_stdio.py
 
 六、许可与声明
   本项目基于 NASA OpenVSP（NOSA 1.3）的汉化修改版本；修改与分发声明见 MODIFICATIONS.txt。
+  内置 XFOIL 6.99 遵循 GPL-2.0，详见 THIRD-PARTY-NOTICES.txt 与 ai\vendor\xfoil\LICENSE_XFOIL_GPL2.txt。
   本软件为社区修改版，不代表 NASA 或上游背书。仅供合法民用/科研用途。
 """
 
-SETUP_AI_ENV = """@echo off
+SETUP_AI_ENV = r"""@echo off
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 echo ============================================
-echo  OpenVSP AI R2 AI 后端环境检查
+echo  OpenVSP AI V3.1 AI 后端环境检查
 echo ============================================
 set "PYTHON=%~dp0ai\python\python.exe"
 if exist "%PYTHON%" goto verify
-for /f "delims=" %%P in ('where python 2^>nul') do if not defined PYTHON set "PYTHON=%%P"
+set "PYTHON="
+for /f "delims=" %%P in ('where python 2^>nul') do (
+  echo "%%P" | findstr /i "WindowsApps" >nul
+  if errorlevel 1 if not defined PYTHON set "PYTHON=%%P"
+)
 if not defined PYTHON (
   echo [错误] 未找到 python.exe，也未找到内置运行时 ai\python\python.exe。
   echo        请安装 Python 3.13（64 位，勾选 Add python.exe to PATH），
@@ -239,12 +381,12 @@ if not defined PYTHON (
 echo 使用解释器: "%PYTHON%"
 "%PYTHON%" -c "import sys; sys.exit(0 if sys.version_info[:2]==(3,13) else 1)" >nul 2>nul
 if errorlevel 1 (
-  echo [错误] 该解释器不是可运行的 Python 3.13，可能是 Microsoft Store 占位别名。
-  echo        请安装 Python 3.13，或设置 OPENVSP_AI_PYTHON。
+  echo [提示] 当前解释器不是 Python 3.13（随包 OpenVSP Python API 为 cp313）。
+  echo        请确认它不是 Microsoft Store 占位别名，或设置 OPENVSP_AI_PYTHON 指向 Python 3.13。
   pause
   exit /b 1
 )
-"%PYTHON%" -c "import numpy, docx, matplotlib, pypdf, openpyxl, six" >nul 2>nul
+"%PYTHON%" -c "import numpy, docx, matplotlib, pypdf, openpyxl, PIL, defusedxml" >nul 2>nul
 if errorlevel 1 (
   echo 正在安装 AI 依赖...
   "%PYTHON%" -m pip install -r "%~dp0ai\requirements.txt"
@@ -259,33 +401,31 @@ echo AI 后端环境可用。现在可以启动 vsp.exe 使用 AI 设计模块�
 pause
 """
 
-MODIFICATIONS_R2 = """OpenVSP-zh-CN-r2 modified distribution
-Date: 2026-11-01
+MODIFICATIONS_R2 = f"""OpenVSP AI V3.1 modified distribution
+Date: {BUILD_DATE}
 
 This Modification is derived, directly or indirectly, from Original Software
 provided by NASA under the NASA Open Source Agreement 1.3. No government or
 upstream endorsement is asserted.
 
-R2 changes (relative to OpenVSP-3.51.3-zh-CN-r1):
-  - Added the AI Design module to the OpenVSP GUI: top-level "AI" menu,
-    FLTK AI design dialog (provider/base URL/API key/model list/prompt/log),
-    WinHTTP model-list retrieval, DPAPI-protected API key storage, and a
-    child-process runner for the bundled Python design backend.
-  - Added the bundled Python AI design backend (ai/): OpenAI-compatible
-    providers (DeepSeek/GLM/Kimi/OpenAI/custom), tool-calling agent,
-    OpenVSP/VSPAERO bridge, requirement-to-geometry designer, offline
-    rule-based fallback, and Word report generation from the built-in
-    template.
-  - Added the OpenVSP MCP server (mcp/): stdio JSON-RPC 2.0, legacy
-    (2025-11-25) initialize handshake, tools for model building, VSPAERO
-    runs, geometry export and report generation.
-  - Added R2 documentation, source changes snapshot and portable packaging.
-  - Preserved R1 Simplified-Chinese localization, geometry/solver kernels and
-    file-format compatibility.
+V3.1 changes (relative to OpenVSP-3.51.3-zh-CN-r3, r2.3 and R1):
+  - Updated software name and product version to OpenVSP AI V3.1 / V3.1.
+  - Includes all blocker, high-risk, and compatibility fixes documented in
+    docs/29-R2.3-功能审查与测试报告.md (B01-B04, H01-H08, C01-C06):
+    longest-marker inequality parsing, full hard-constraint & conflict
+    aggregation with exact operators, supplemental single-point XFOIL design
+    alpha evaluation (no silent boundary clipping or mixed ranking), signed
+    roll eigenvalue time-domain integration, single application of GA
+    tail_scale, spec synchronization on sequential edits, inherited altitude
+    for Mach conversion, self-intersection-free flap hinge geometry & unified
+    export, ASCII VSPAERO staging for non-ASCII paths, final model path and
+    finite-core polar parsing in MCP, dirty-tracked merge-on-save GUI config,
+    strict installer env ownership, embedded python ._pth completeness,
+    NumPy 2.x fix for vsp_airfoils, stlb removal, and native script fixes.
 
-The corresponding modified source is supplied in patches/source-changes/ and
-patches/r2-ui.patch. Preserve this notice and the LICENSE when sharing this
-distribution.
+The corresponding modified source is supplied in patches/source-changes/,
+patches/scripts/, and patches/v3.1-ui.patch. Preserve this notice,
+THIRD-PARTY-NOTICES.txt, and the LICENSE when sharing this distribution.
 """
 
 

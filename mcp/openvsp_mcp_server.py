@@ -11,8 +11,8 @@ Design notes
 * stdout is reserved for protocol frames only.  At start-up the real stdout
   file descriptor is duplicated and fd 1 is redirected to stderr, so any
   C++ `printf` produced by the OpenVSP API / VSPAERO cannot corrupt the MCP
-  stream.  stdout is likewise replaced by /dev/null so child processes that
-  inherit fd 0 cannot steal protocol lines from the client.
+  stream.  stdin is likewise replaced by /dev/null in worker children so child
+  processes that inherit fd 0 cannot steal protocol lines from the client.
 * The server implements the **legacy** MCP lifecycle (`initialize` ->
   `notifications/initialized` -> `tools/list` / `tools/call`) with
   protocolVersion ``2025-11-25`` (also accepts ``2025-06-18`` /
@@ -41,17 +41,109 @@ Usage
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
+import uuid
 from datetime import datetime
 from pathlib import Path
+
+
+def _is_ascii_path(path) -> bool:
+    try:
+        return str(path).isascii()
+    except Exception:
+        return False
+
+
+def _mcp_ascii_temp_root(subdir: str = "openvsp_mcp_stage") -> Path:
+    """Return a guaranteed pure-ASCII writable directory (handles Chinese Windows usernames)."""
+    raw_tmp = Path(tempfile.gettempdir())
+    candidates = []
+    if _is_ascii_path(raw_tmp):
+        candidates.append(str(raw_tmp))
+    elif os.name == "nt":
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(1024)
+            n = ctypes.windll.kernel32.GetShortPathNameW(str(raw_tmp), buf, len(buf))
+            if 0 < n < len(buf) and buf.value.isascii():
+                candidates.append(buf.value)
+        except Exception:
+            pass
+    for base in (os.environ.get("PUBLIC") or r"C:\Users\Public",
+                 os.environ.get("ProgramData") or "", r"C:\Temp"):
+        if base and _is_ascii_path(base):
+            candidates.append(base)
+    for base in candidates:
+        try:
+            d = Path(base) / subdir
+            d.mkdir(parents=True, exist_ok=True)
+            if _is_ascii_path(d):
+                return d
+        except OSError:
+            continue
+    d = raw_tmp / subdir
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _vsp_read_file(vsp, path: Path) -> None:
+    if _is_ascii_path(path):
+        vsp.ReadVSPFile(str(path))
+        return
+    stage = _mcp_ascii_temp_root() / ("in_" + uuid.uuid4().hex[:8])
+    stage.mkdir(parents=True, exist_ok=True)
+    try:
+        tmp = stage / "model.vsp3"
+        shutil.copy2(path, tmp)
+        vsp.ReadVSPFile(str(tmp))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _vsp_write_file(vsp, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _is_ascii_path(path):
+        vsp.SetVSP3FileName(str(path))
+        vsp.WriteVSPFile(str(path), vsp.SET_ALL)
+        return
+    stage = _mcp_ascii_temp_root() / ("out_" + uuid.uuid4().hex[:8])
+    stage.mkdir(parents=True, exist_ok=True)
+    try:
+        tmp = stage / "model.vsp3"
+        vsp.SetVSP3FileName(str(tmp))
+        vsp.WriteVSPFile(str(tmp), vsp.SET_ALL)
+        shutil.copy2(tmp, path)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _vsp_export_file(vsp, path: Path, export_type) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _is_ascii_path(path):
+        vsp.ExportFile(str(path), vsp.SET_ALL, export_type)
+        return
+    stage = _mcp_ascii_temp_root() / ("exp_" + uuid.uuid4().hex[:8])
+    stage.mkdir(parents=True, exist_ok=True)
+    try:
+        tmp = stage / ("export" + (path.suffix or ".dat"))
+        vsp.ExportFile(str(tmp), vsp.SET_ALL, export_type)
+        if tmp.is_file():
+            shutil.copy2(tmp, path)
+        else:
+            raise ToolError(ERR_EXPORT_FAILED, "OpenVSP 导出未生成文件: %s" % path.name)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 # ---------------------------------------------------------------------------
 # Identity / protocol constants
@@ -68,7 +160,7 @@ SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2024-11-05")
 #: Modern era that is *not* implemented (detected to answer with a clear hint).
 MODERN_PROTOCOL = "2026-07-28"
 
-DEFAULT_OPENVSP_ROOT = os.environ.get("OPENVSP_ROOT", r"C:\OpenVSP-3.51.3-win64")
+DEFAULT_OPENVSP_ROOT = r"D:\Zcoding\OpenVSP-3.51.3-win64"
 
 # JSON-RPC 2.0 error codes
 PARSE_ERROR = -32700
@@ -351,11 +443,22 @@ class Config:
 def resolve_config() -> Config:
     env = os.environ
     here = Path(__file__).resolve().parent
+    portable_root = here.parent
 
     root = (env.get("OPENVSP_ROOT") or "").strip()
     if not root:
-        for candidate in (DEFAULT_OPENVSP_ROOT, r"C:\OpenVSP-3.51.3-win64",
-                          r"C:\Program Files\OpenVSP"):
+        for candidate in (
+            str(portable_root),
+            DEFAULT_OPENVSP_ROOT,
+            r"C:\OpenVSP-3.51.3-win64",
+            r"C:\Program Files\OpenVSP",
+        ):
+            cand_p = Path(candidate)
+            if cand_p.is_dir() and (cand_p / "vspaero.exe").is_file():
+                root = str(cand_p.resolve())
+                break
+    if not root:
+        for candidate in (str(portable_root), DEFAULT_OPENVSP_ROOT):
             if Path(candidate).is_dir():
                 root = candidate
                 break
@@ -402,7 +505,7 @@ def resolve_config() -> Config:
 
 
 # ---------------------------------------------------------------------------
-# Optional AI backend (<REPO_ROOT>\ai, package ai_design)
+# Optional AI backend (D:\Zcoding\OpenVSP-R2\ai, package ai_design)
 # ---------------------------------------------------------------------------
 
 
@@ -426,7 +529,11 @@ def _ai_design_modules():
     import importlib.util
 
     found = []
-    for name in ("report", "vsp_bridge", "designer", "tools", "agent"):
+    for name in ("report", "vsp_bridge", "designer", "tools", "agent",
+                 "requirements", "mission_sizing", "criteria",
+                 "aero_corrections", "ga_optimizer", "stability_guard",
+                 "airfoils", "aero_rules", "domain_router",
+                 "airfoil_studio", "propeller_studio"):
         try:
             if importlib.util.find_spec("ai_design." + name) is not None:
                 found.append(name)
@@ -456,13 +563,25 @@ _AI_ROW_ALIASES = (
 )
 
 
-def _adapt_analysis_for_ai(analysis):
-    """Add VSPAERO/OpenVSP column aliases expected by ai_design.report.
+def _adapt_reference_for_ai(refs):
+    """Map MCP reference dict keys (S_ref/b_ref/c_ref/xcg) to ai_design.report keys."""
+    if not isinstance(refs, dict):
+        return refs
+    out = dict(refs)
+    for dst, src in (("sref_m2", "S_ref"), ("bref_m", "b_ref"),
+                     ("cref_m", "c_ref"), ("xcg_m", "xcg")):
+        if dst not in out and out.get(src) is not None:
+            out[dst] = out[src]
+    return out
 
-    Our tool rows use ``alpha_deg/CL/CD/...`` while ``ai_design.report`` was
-    written against ``AoA/CLtot/CDtot/...`` column names.  Supplying both keeps
-    the optional AI report path (tables + matplotlib figures) working without
-    touching the AI backend.
+
+def _adapt_analysis_for_ai(analysis):
+    """Add VSPAERO/OpenVSP aliases expected by ai_design.report.
+
+    Maps MCP row keys (``alpha_deg/CL/CD/...``), ``summary`` metrics,
+    ``stability`` derivatives/SM/Xnp, ``reference`` and ``flow`` into the
+    canonical keys consumed by ``ai_design.report`` while keeping original
+    MCP keys intact.
     """
     if not isinstance(analysis, dict):
         return analysis
@@ -478,6 +597,80 @@ def _adapt_analysis_for_ai(analysis):
             for alias, key in _AI_ROW_ALIASES:
                 if alias not in row and row.get(key) is not None:
                     row[alias] = row[key]
+
+    # Reference & flow keys
+    if isinstance(adapted.get("reference"), dict):
+        adapted["reference"] = _adapt_reference_for_ai(adapted["reference"])
+    flow = adapted.get("flow")
+    if isinstance(flow, dict):
+        if "velocity_ms" not in flow and flow.get("vinf") is not None:
+            flow["velocity_ms"] = flow["vinf"]
+        if "density_kgm3" not in flow and flow.get("rho") is not None:
+            flow["density_kgm3"] = flow["rho"]
+
+    # Summary -> aero keys
+    summary = adapted.get("summary")
+    if isinstance(summary, dict):
+        aero = dict(adapted.get("aero") or {})
+        for dst, src in (
+            ("cl_max", "CL_max"),
+            ("alpha_at_cl_max_deg", "alpha_at_CL_max_deg"),
+            ("cl_at_zero_deg", "CL_at_alpha0"),
+            ("cl_alpha_per_rad", "CL_alpha_per_rad"),
+            ("cd0_estimate", "CD0_estimated"),
+            ("ld_max", "LD_max"),
+            ("alpha_at_ld_max_deg", "alpha_at_LD_max_deg"),
+            ("alpha_zero_lift_deg", "alpha_zero_lift_deg"),
+        ):
+            if dst not in aero and summary.get(src) is not None:
+                aero[dst] = summary[src]
+        if aero:
+            adapted["aero"] = aero
+
+    # Stability keys & derivative aliases
+    stability = adapted.get("stability")
+    if isinstance(stability, dict):
+        sm = stability.get("static_margin")
+        if sm is None:
+            sm = stability.get("SM")
+        if sm is None and isinstance(summary, dict):
+            sm = summary.get("SM_estimated")
+        if sm is not None:
+            stability.setdefault("static_margin", sm)
+            stability.setdefault("stable", bool(sm > 0))
+        xnp = stability.get("neutral_point_m")
+        if xnp is None:
+            xnp = stability.get("X_np_m")
+        if xnp is None and isinstance(summary, dict):
+            xnp = summary.get("X_np_estimated_m")
+        if xnp is not None:
+            stability.setdefault("neutral_point_m", xnp)
+        ref = adapted.get("reference") if isinstance(adapted.get("reference"), dict) else {}
+        if "xcg_m" not in stability and ref.get("xcg_m") is not None:
+            stability["xcg_m"] = ref["xcg_m"]
+        derivs = stability.get("derivatives")
+        if isinstance(derivs, dict):
+            for dst, src in (
+                ("cl_alpha_per_rad", "CL_alpha_per_rad"),
+                ("cm_alpha_per_rad", "Cm_alpha_per_rad"),
+                ("cl_q", "CL_q_per_rad"),
+                ("cm_q", "Cm_q_per_rad"),
+                ("cn_beta_per_rad", "Cn_beta_per_rad"),
+                ("cy_beta_per_rad", "CY_beta_per_rad"),
+                ("cl_beta_per_rad", "Cl_beta_per_rad"),
+            ):
+                if dst not in derivs and derivs.get(src) is not None:
+                    derivs[dst] = derivs[src]
+            # Backfill lateral/directional derivatives from beta_sweep summary if present
+            beta_info = summary.get("beta_sweep") if isinstance(summary, dict) else None
+            if isinstance(beta_info, dict):
+                for dst, src in (
+                    ("cn_beta_per_rad", "Cn_beta_per_rad"),
+                    ("cy_beta_per_rad", "CY_beta_per_rad"),
+                    ("cl_beta_per_rad", "Cl_beta_per_rad"),
+                ):
+                    if dst not in derivs and beta_info.get(src) is not None:
+                        derivs[dst] = beta_info[src]
     return adapted
 
 
@@ -537,9 +730,21 @@ def parse_polar(path: Path):
             values = [float(t) for t in tokens[:len(header)]]
         except ValueError:
             continue
-        if any(not math.isfinite(v) for v in values):
+        row = {}
+        nonfinite_cols = []
+        for col, v in zip(header, values):
+            if math.isfinite(v):
+                row[col] = v
+            else:
+                row[col] = None
+                nonfinite_cols.append(col)
+        # 仅当核心工况/气动力列（AoA/CLtot/CDtot）非有限时才丢弃该行；
+        # 附属列（如 CL=0 时的 E/Ew=inf）置空保留，避免静默丢失有效极线工况。
+        if any(row.get(k) is None for k in ("AoA", "CLtot", "CDtot")):
             continue
-        rows.append(dict(zip(header, values)))
+        if nonfinite_cols:
+            row["_nonfinite_columns"] = nonfinite_cols
+        rows.append(row)
     return header, rows
 
 
@@ -566,15 +771,21 @@ def _normalise_polar_rows(rows):
             "CL_induced": row.get("CLi"),
             "CD_induced": row.get("CDi"),
             "CD_zero_lift": row.get("CDo"),
+            **({"nonfinite_columns": list(row["_nonfinite_columns"])}
+               if row.get("_nonfinite_columns") else {}),
         })
     return out
 
 
 def _polar_summary(rows, refs: dict):
     """Derived aerodynamic metrics from polar rows (all quantities SI/deg)."""
-    valid = [r for r in rows if r.get("alpha_deg") is not None and r.get("CL") is not None]
-    if not valid:
+    all_valid = [r for r in rows if r.get("alpha_deg") is not None and r.get("CL") is not None]
+    if not all_valid:
         return {}
+    # Filter out nonzero sideslip rows when longitudinal (beta==0) rows exist,
+    # so lift/drag/Cm regressions are never polluted by beta sweeps.
+    beta_zero = [r for r in all_valid if abs(r.get("beta_deg") or 0.0) <= 1e-6]
+    valid = beta_zero if beta_zero else all_valid
     valid.sort(key=lambda r: r["alpha_deg"])
     summary = {
         "n_points": len(valid),
@@ -830,9 +1041,13 @@ def _estimate_modes(derivatives, rows, refs, flow, mass_kg, inertia):
 # ---------------------------------------------------------------------------
 
 
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
 def _xml_escape(text: str) -> str:
-    return (str(text).replace("&", "&amp;").replace("<", "&lt;")
-            .replace(">", "&gt;").replace('"', "&quot;"))
+    cleaned = _XML_ILLEGAL_RE.sub("", str(text))
+    return (cleaned.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;").replace("'", "&apos;"))
 
 
 def _write_minimal_docx(path: Path, blocks, title: str):
@@ -989,7 +1204,7 @@ def _report_blocks(report: dict):
             detail = ", ".join("%s=%s" % (k, round(params[k], 4) if isinstance(params[k], float) else params[k])
                                for k in keys)
             geom_rows.append([item.get("name"), item.get("type"), detail])
-            blocks.append(("table", ["名称", "类型", "关键参数"], geom_rows))
+        blocks.append(("table", ["名称", "类型", "关键参数"], geom_rows))
     else:
         blocks.append(("p", "（没有可用的几何组件信息。）"))
 
@@ -1080,10 +1295,14 @@ def _report_paragraphs(report: dict):
 WORKER_OPS = ("openvsp_run_vspaero",)
 
 _KNOWN_SPEC_KEYS = {
-    "name", "S_ref", "AR", "taper", "sweep", "dihedral", "cant", "v_tail",
-    "Sh", "Vv", "engine", "fuselage_len", "include_fuselage",
+    "name", "configuration", "S_ref", "AR", "taper", "sweep", "dihedral", "cant",
+    "v_tail", "Sh", "Vv", "engine", "fuselage_len", "include_fuselage",
     "fuselage_fineness", "h_tail_AR", "v_tail_AR", "tail_taper", "tail_sweep",
-    "x_wing", "tail_x",
+    "tail_dihedral", "x_wing", "tail_x",
+    "winglet_enabled", "winglet_height_ratio", "winglet_cant_deg", "twist_deg",
+    "canard_area_ratio", "canard_incidence_deg",
+    "tandem_area_ratio", "tandem_decalage_deg",
+    "mass_kg",
 }
 
 _VSPAERO_OUTPUT_EXTS = (
@@ -1192,21 +1411,38 @@ class Engine:
         cmd = [self.cfg.python, str(Path(__file__).resolve()),
                "--worker", str(req_path), str(resp_path)]
         _log(_DEBUG, "worker -> %s", name)
+        job_handle = None
         try:
-            proc = subprocess.run(cmd, cwd=str(tmp_dir), env=env,
-                                  capture_output=True, timeout=self.cfg.worker_timeout)
-        except subprocess.TimeoutExpired:
-            self._cleanup(req_path, resp_path)
-            raise ToolError(ERR_WORKER_TIMEOUT,
-                            "OpenVSP worker 执行超时（%.0f 秒，工具 %s）；"
-                            "可增大 OPENVSP_MCP_WORKER_TIMEOUT 或减小网格/计算量。"
-                            % (self.cfg.worker_timeout, name))
+            proc = subprocess.Popen(cmd, cwd=str(tmp_dir), env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if os.name == "nt":
+                job_handle = self._attach_kill_on_close_job(proc.pid)
+            try:
+                stdout_b, stderr_b = proc.communicate(timeout=self.cfg.worker_timeout)
+            except subprocess.TimeoutExpired:
+                if job_handle:
+                    self._close_job(job_handle)
+                    job_handle = None
+                else:
+                    proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
+                self._cleanup(req_path, resp_path)
+                raise ToolError(ERR_WORKER_TIMEOUT,
+                                "OpenVSP worker 执行超时（%.0f 秒，工具 %s）；"
+                                "可增大 OPENVSP_MCP_WORKER_TIMEOUT 或减小网格/计算量。"
+                                % (self.cfg.worker_timeout, name))
         except OSError as exc:
             self._cleanup(req_path, resp_path)
             raise ToolError(ERR_WORKER_FAILED, "无法启动 worker: %s" % exc)
+        finally:
+            if job_handle:
+                self._close_job(job_handle)
         try:
             if not resp_path.is_file():
-                tail = _tail(proc.stderr) or _tail(proc.stdout)
+                tail = _tail(stderr_b) or _tail(stdout_b)
                 raise ToolError(ERR_WORKER_FAILED,
                                 "worker 未返回结果 (exit=%s)。stderr: %s"
                                 % (proc.returncode, tail))
@@ -1224,6 +1460,78 @@ class Engine:
                             error.get("message") or "worker 执行失败",
                             data=error.get("data"))
         return data.get("result")
+
+    @staticmethod
+    def _attach_kill_on_close_job(pid: int):
+        """Attach a Windows Job Object with KILL_ON_JOB_CLOSE so child vspaero.exe dies on timeout."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+
+            class _BasicLimit(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+                )]
+
+            class _ExtendedLimit(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BasicLimit),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = _ExtendedLimit()
+            info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = kernel32.SetInformationJobObject(
+                wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info),
+            )
+            if not ok:
+                kernel32.CloseHandle(wintypes.HANDLE(job))
+                return None
+            h_proc = kernel32.OpenProcess(0x0101, False, int(pid))  # SET_QUOTA | TERMINATE
+            if not h_proc:
+                kernel32.CloseHandle(wintypes.HANDLE(job))
+                return None
+            try:
+                if not kernel32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(h_proc)):
+                    kernel32.CloseHandle(wintypes.HANDLE(job))
+                    return None
+            finally:
+                kernel32.CloseHandle(wintypes.HANDLE(h_proc))
+            return int(job)
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _close_job(job_handle) -> None:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(int(job_handle)))
+        except Exception:  # noqa: BLE001
+            pass
 
     @staticmethod
     def _cleanup(*paths):
@@ -1273,8 +1581,47 @@ class Engine:
             self._package_dir = str(Path(vsp.__file__).resolve().parent)
         except Exception:  # noqa: BLE001
             self._package_dir = cfg.root
+        # OpenVSP 的 CheckForVSPAERO / SetVSPAEROPath 在非 ASCII 路径下可能失败或崩溃；
+        # 当探测到的路径无效时，将求解器可执行文件同步到纯 ASCII 缓存目录并显式注册。
+        self._ensure_vspaero_ascii_path(vsp)
         _log(_INFO, "OpenVSP Python API 已加载: %s (%s)", vsp.GetVSPVersion(), self._package_dir)
         return vsp
+
+    def _ensure_vspaero_ascii_path(self, vsp) -> str | None:
+        try:
+            cur = vsp.GetVSPAEROPath()
+        except Exception:  # noqa: BLE001
+            cur = ""
+        if cur and Path(cur, "vspaero.exe").is_file() and _is_ascii_path(cur):
+            return cur
+        candidates = []
+        if getattr(self, "_package_dir", None):
+            candidates.append(Path(self._package_dir))
+        candidates.append(Path(self.cfg.root))
+        for cand in candidates:
+            if not (cand.is_dir() and (cand / "vspaero.exe").is_file()):
+                continue
+            if _is_ascii_path(cand):
+                target = cand
+            else:
+                tag = hashlib.sha256(str(cand).encode("utf-8")).hexdigest()[:10]
+                target = _mcp_ascii_temp_root("openvsp_vspaero_bin") / tag
+                target.mkdir(parents=True, exist_ok=True)
+                for exe_name in ("vspaero.exe", "vspviewer.exe", "vsploads.exe"):
+                    src_exe = cand / exe_name
+                    if not src_exe.is_file():
+                        continue
+                    dst_exe = target / exe_name
+                    if (not dst_exe.is_file()
+                            or dst_exe.stat().st_size != src_exe.stat().st_size
+                            or int(dst_exe.stat().st_mtime) != int(src_exe.stat().st_mtime)):
+                        shutil.copy2(src_exe, dst_exe)
+            try:
+                vsp.SetVSPAEROPath(str(target))
+                return str(target)
+            except Exception as exc:  # noqa: BLE001
+                _log(_WARN, "SetVSPAEROPath(%s) 失败: %s", target, exc)
+        return cur or None
 
     def _ensure_model(self):
         vsp = self._ensure_vsp()
@@ -1289,7 +1636,7 @@ class Engine:
         if path and Path(path).is_file():
             try:
                 vsp.ClearVSPModel()
-                vsp.ReadVSPFile(str(path))
+                _vsp_read_file(vsp, Path(path))
                 vsp.Update()
             except Exception as exc:  # noqa: BLE001
                 raise ToolError(ERR_IO, "读取模型文件失败 %s: %s" % (path, exc))
@@ -1558,10 +1905,15 @@ class Engine:
                              lo=lo, hi=hi)
 
         name = str(spec.get("name") or "UAV").strip() or "UAV"
+        configuration = str(spec.get("configuration") or "conventional").strip().lower()
+        if configuration not in ("conventional", "vtail", "flying_wing", "canard", "tandem"):
+            warnings.append("未识别的 configuration=%r，已回退为 conventional" % configuration)
+            configuration = "conventional"
         s_ref = number("S_ref", 1.2, 1e-4, 1e5)
         aspect = number("AR", 8.0, 1.0, 60.0)
         taper = number("taper", 0.7, 0.05, 1.0)
-        sweep = number("sweep", 2.0, -60.0, 60.0)
+        default_sweep = 24.0 if configuration == "flying_wing" else 2.0
+        sweep = number("sweep", default_sweep, -60.0, 60.0)
         dihedral = number("dihedral", 3.0, -60.0, 60.0)
         cant = number("cant", 0.0, -60.0, 60.0)
         v_tail = bool(spec.get("v_tail", True))
@@ -1569,12 +1921,29 @@ class Engine:
         vv = number("Vv", 0.05, 0.0, 1.0)
         engine = str(spec.get("engine") or "none").strip().lower()
         fuselage_len = number("fuselage_len", None, 0.05, 1e4)
-        include_fuselage = bool(spec.get("include_fuselage", True))
+        default_include_fuselage = (configuration != "flying_wing")
+        include_fuselage = bool(spec.get("include_fuselage", default_include_fuselage))
         fineness = number("fuselage_fineness", 7.0, 2.0, 40.0)
         h_tail_ar = number("h_tail_AR", 4.0, 1.0, 20.0)
         v_tail_ar = number("v_tail_AR", 2.0, 0.5, 10.0)
         tail_taper = number("tail_taper", 0.6, 0.05, 1.0)
         tail_sweep = number("tail_sweep", 5.0, -40.0, 60.0)
+        tail_dihedral = number("tail_dihedral", 35.0, -70.0, 70.0)
+        if abs(tail_dihedral) < 15.0:
+            fixed_td = 35.0 if tail_dihedral >= 0.0 else -35.0
+            if configuration == "vtail":
+                warnings.append("V 尾上反角 |%.1f°| 过小，已自动调整为 %.1f°" % (tail_dihedral, fixed_td))
+            tail_dihedral = fixed_td
+        winglet_enabled = bool(spec.get("winglet_enabled", configuration == "flying_wing"))
+        winglet_height_ratio = number("winglet_height_ratio", 0.14, 0.04, 0.35)
+        winglet_cant_deg = number("winglet_cant_deg", 82.0, 45.0, 90.0)
+        default_twist = -4.0 if configuration == "flying_wing" else 0.0
+        twist_deg = number("twist_deg", default_twist, -15.0, 10.0)
+        canard_area_ratio = number("canard_area_ratio", 0.18, 0.08, 0.35)
+        canard_incidence_deg = number("canard_incidence_deg", 2.5, -5.0, 10.0)
+        tandem_area_ratio = number("tandem_area_ratio", 0.85, 0.45, 1.25)
+        tandem_decalage_deg = number("tandem_decalage_deg", 2.0, -3.0, 8.0)
+        mass_kg = number("mass_kg", None, 1e-3, 1e6)
         x_wing = number("x_wing", None, -1e4, 1e4)
         tail_x = number("tail_x", None, -1e4, 1e4)
 
@@ -1582,16 +1951,23 @@ class Engine:
         if fuselage_len is None:
             fuselage_len = 0.45 * span
         if x_wing is None:
-            x_wing = 0.28 * fuselage_len
+            if configuration == "canard":
+                x_wing = 0.54 * fuselage_len
+            elif configuration == "tandem":
+                x_wing = 0.18 * fuselage_len
+            elif configuration == "flying_wing":
+                x_wing = 0.0
+            else:
+                x_wing = 0.28 * fuselage_len
         if tail_x is None:
             tail_x = 0.72 * fuselage_len
         if sh is None:
             sh = 0.18 * s_ref
         if include_fuselage and fuselage_len < 0.25 * span:
             warnings.append("fuselage_len 相对翼展偏短（<0.25*span），模型可能看起来不协调")
-        if not include_fuselage and sh <= 0:
+        if configuration == "conventional" and not include_fuselage and sh <= 0:
             warnings.append("未生成机身且平尾面积为 0")
-        if tail_x <= x_wing:
+        if configuration in ("conventional", "vtail", "tandem") and tail_x <= x_wing:
             fixed = x_wing + 0.18 * fuselage_len
             warnings.append("tail_x 必须在机翼之后，已自动调整为 %.3f m" % fixed)
             tail_x = fixed
@@ -1599,6 +1975,7 @@ class Engine:
             warnings.append("cant 以整翼绕 X 轴刚性滚转近似实现（OpenVSP WING 无独立 Cant 参数）")
         return {
             "name": name,
+            "configuration": configuration,
             "S_ref": s_ref,
             "AR": aspect,
             "taper": taper,
@@ -1616,13 +1993,24 @@ class Engine:
             "v_tail_AR": v_tail_ar,
             "tail_taper": tail_taper,
             "tail_sweep": tail_sweep,
+            "tail_dihedral": tail_dihedral,
+            "winglet_enabled": winglet_enabled,
+            "winglet_height_ratio": winglet_height_ratio,
+            "winglet_cant_deg": winglet_cant_deg,
+            "twist_deg": twist_deg,
+            "canard_area_ratio": canard_area_ratio,
+            "canard_incidence_deg": canard_incidence_deg,
+            "tandem_area_ratio": tandem_area_ratio,
+            "tandem_decalage_deg": tandem_decalage_deg,
+            "mass_kg": mass_kg,
             "x_wing": x_wing,
             "tail_x": tail_x,
             "_warnings": warnings,
         }
 
     def _add_wing(self, vsp, name, span, area, taper, sweep=0.0, dihedral=0.0,
-                  x=0.0, z=0.0, x_rotation=0.0, symmetric=True):
+                  x=0.0, y=0.0, z=0.0, x_rotation=0.0, y_rotation=0.0,
+                  twist=0.0, symmetric=True):
         geom_id = vsp.AddGeom("WING", "")
         vsp.SetGeomName(geom_id, name)
         root = 2.0 * area / (span * (1.0 + taper))
@@ -1636,10 +2024,16 @@ class Engine:
             raise ToolError(ERR_INTERNAL, "创建机翼 %s 失败（核心尺寸参数缺失）" % name)
         self._set_parm(vsp, geom_id, "Sweep", "XSec_1", sweep)
         self._set_parm(vsp, geom_id, "Dihedral", "XSec_1", dihedral)
+        if twist:
+            self._set_parm(vsp, geom_id, "Twist", "XSec_1", twist)
         self._set_parm(vsp, geom_id, "X_Rel_Location", "XForm", x)
+        if y:
+            self._set_parm(vsp, geom_id, "Y_Rel_Location", "XForm", y)
         self._set_parm(vsp, geom_id, "Z_Rel_Location", "XForm", z)
         if x_rotation:
             self._set_parm(vsp, geom_id, "X_Rel_Rotation", "XForm", x_rotation)
+        if y_rotation:
+            self._set_parm(vsp, geom_id, "Y_Rel_Rotation", "XForm", y_rotation)
         if not symmetric:
             self._set_parm(vsp, geom_id, "Sym_Planar_Flag", "Sym", 0.0)
         vsp.Update()
@@ -1673,44 +2067,126 @@ class Engine:
             raw_spec = {}
         spec = self._normalise_spec(raw_spec)
         warnings = spec.pop("_warnings")
+        configuration = spec["configuration"]
 
         span = math.sqrt(spec["AR"] * spec["S_ref"])
         taper = spec["taper"]
         fuselage_len = spec["fuselage_len"]
         x_wing = spec["x_wing"]
         tail_x = spec["tail_x"]
-        z_wing = 0.06 * fuselage_len
+        z_wing = 0.0 if (configuration == "flying_wing" and not spec["include_fuselage"]) else 0.06 * fuselage_len
         z_tail = 0.03 * fuselage_len
 
         vsp.ClearVSPModel()
         vsp.Update()
 
+        wing_area_actual = spec["S_ref"]
+        if configuration == "tandem":
+            wing_area_actual = spec["S_ref"] / (1.0 + spec["tandem_area_ratio"])
+            span = math.sqrt(spec["AR"] * wing_area_actual)
+
         wing, root_chord, tip_chord = self._add_wing(
-            vsp, "Wing", span, spec["S_ref"], taper,
+            vsp, "Wing", span, wing_area_actual, taper,
             sweep=spec["sweep"], dihedral=spec["dihedral"],
-            x=x_wing, z=z_wing, x_rotation=spec["cant"], symmetric=True)
+            x=x_wing, z=z_wing, x_rotation=spec["cant"],
+            twist=spec["twist_deg"], symmetric=True)
 
+        extra_aero = []
         htail = None
-        if spec["Sh"] and spec["Sh"] > 0:
-            h_span = math.sqrt(spec["h_tail_AR"] * spec["Sh"])
-            htail, _, _ = self._add_wing(
-                vsp, "HTail", h_span, spec["Sh"], spec["tail_taper"],
-                sweep=spec["tail_sweep"], x=tail_x, z=z_tail, symmetric=True)
-        else:
-            warnings.append("未生成平尾（Sh=0）")
-
         vtail = None
         sv = 0.0
+        sh_eff = spec["Sh"]
         l_tail = max(tail_x - x_wing, 0.05 * fuselage_len)
-        if spec["v_tail"] and spec["Vv"] > 0:
-            sv = spec["Vv"] * spec["S_ref"] * span / l_tail
-            v_span = math.sqrt(spec["v_tail_AR"] * sv)
+
+        if configuration == "conventional":
+            if spec["Sh"] and spec["Sh"] > 0:
+                h_span = math.sqrt(spec["h_tail_AR"] * spec["Sh"])
+                htail, _, _ = self._add_wing(
+                    vsp, "HTail", h_span, spec["Sh"], spec["tail_taper"],
+                    sweep=spec["tail_sweep"], x=tail_x, z=z_tail, symmetric=True)
+            else:
+                warnings.append("未生成平尾（Sh=0）")
+
+            if spec["v_tail"] and spec["Vv"] > 0:
+                sv = spec["Vv"] * spec["S_ref"] * span / l_tail
+                v_span = math.sqrt(spec["v_tail_AR"] * sv)
+                vtail, _, _ = self._add_wing(
+                    vsp, "VTail", v_span, sv, spec["tail_taper"],
+                    sweep=spec["tail_sweep"], x=tail_x, z=0.0,
+                    x_rotation=90.0, symmetric=False)
+            else:
+                warnings.append("未生成垂尾（v_tail=false 或 Vv=0）")
+
+        elif configuration == "vtail":
+            gamma_rad = math.radians(abs(spec["tail_dihedral"]))
+            cos2 = max(math.cos(gamma_rad) ** 2, 0.15)
+            sin2 = max(math.sin(gamma_rad) ** 2, 0.15)
+            sv_need = (spec["Vv"] * spec["S_ref"] * span / l_tail) if spec["Vv"] > 0 else 0.0
+            s_vtail_total = max(spec["Sh"] / cos2, sv_need / sin2, 0.18 * spec["S_ref"])
+            vtail_span = math.sqrt(spec["h_tail_AR"] * s_vtail_total)
             vtail, _, _ = self._add_wing(
-                vsp, "VTail", v_span, sv, spec["tail_taper"],
-                sweep=spec["tail_sweep"], x=tail_x, z=0.0,
-                x_rotation=90.0, symmetric=False)
-        else:
-            warnings.append("未生成垂尾（v_tail=false 或 Vv=0）")
+                vsp, "VTail", vtail_span, s_vtail_total, spec["tail_taper"],
+                sweep=spec["tail_sweep"], dihedral=spec["tail_dihedral"],
+                x=tail_x, z=z_tail, symmetric=True)
+            sv = s_vtail_total * sin2
+            sh_eff = s_vtail_total * cos2
+
+        elif configuration == "flying_wing":
+            sh_eff = 0.0
+            if spec["winglet_enabled"]:
+                semi = span * 0.5
+                tip_x = x_wing + semi * math.tan(math.radians(spec["sweep"]))
+                tip_y = semi * math.cos(math.radians(spec["dihedral"]))
+                tip_z = z_wing + semi * math.sin(math.radians(spec["dihedral"]))
+                wl_h = max(0.06, spec["winglet_height_ratio"] * semi)
+                wl_root = max(0.05, tip_chord * 0.95)
+                wl_tip = max(0.03, wl_root * 0.50)
+                wl_area_pair = (wl_root + wl_tip) * wl_h
+                wl_id, _, _ = self._add_wing(
+                    vsp, "Winglet", wl_h * 2.0, wl_area_pair, wl_tip / wl_root,
+                    sweep=28.0, dihedral=0.0,
+                    x=tip_x, y=tip_y, z=tip_z,
+                    x_rotation=spec["winglet_cant_deg"], symmetric=True)
+                extra_aero.append(wl_id)
+                sv = wl_area_pair * (math.sin(math.radians(spec["winglet_cant_deg"])) ** 2)
+
+        elif configuration == "canard":
+            sh_eff = 0.0
+            canard_area = spec["S_ref"] * spec["canard_area_ratio"]
+            canard_span = math.sqrt(spec["h_tail_AR"] * canard_area)
+            x_canard = max(0.08 * fuselage_len, x_wing - 0.36 * fuselage_len)
+            canard_id, _, _ = self._add_wing(
+                vsp, "Canard", canard_span, canard_area, spec["tail_taper"],
+                sweep=spec["tail_sweep"], dihedral=2.0,
+                x=x_canard, z=z_wing + 0.03 * fuselage_len,
+                y_rotation=spec["canard_incidence_deg"], symmetric=True)
+            extra_aero.append(canard_id)
+            if spec["v_tail"] and spec["Vv"] > 0:
+                l_v = max(tail_x - x_wing, 0.20 * fuselage_len)
+                sv = spec["Vv"] * spec["S_ref"] * span / l_v
+                v_span = math.sqrt(spec["v_tail_AR"] * sv)
+                vtail, _, _ = self._add_wing(
+                    vsp, "VTail", v_span, sv, spec["tail_taper"],
+                    sweep=spec["tail_sweep"], x=tail_x, z=0.0,
+                    x_rotation=90.0, symmetric=False)
+
+        elif configuration == "tandem":
+            sh_eff = 0.0
+            rear_area = spec["S_ref"] - wing_area_actual
+            rear_span = math.sqrt(spec["AR"] * rear_area)
+            rear_id, _, _ = self._add_wing(
+                vsp, "RearWing", rear_span, rear_area, taper,
+                sweep=spec["sweep"], dihedral=spec["dihedral"],
+                x=tail_x, z=z_wing + 0.08 * fuselage_len,
+                y_rotation=-spec["tandem_decalage_deg"], symmetric=True)
+            extra_aero.append(rear_id)
+            if spec["v_tail"] and spec["Vv"] > 0:
+                sv = spec["Vv"] * spec["S_ref"] * span / l_tail
+                v_span = math.sqrt(spec["v_tail_AR"] * sv)
+                vtail, _, _ = self._add_wing(
+                    vsp, "VTail", v_span, sv, spec["tail_taper"],
+                    sweep=spec["tail_sweep"], x=tail_x, z=0.0,
+                    x_rotation=90.0, symmetric=False)
 
         fuselage = None
         if spec["include_fuselage"]:
@@ -1733,7 +2209,7 @@ class Engine:
         vsp.Update()
 
         # Tag geometry sets: aero surfaces in the thin set, bodies in thick set.
-        aero_ids = [geom for geom in (wing, htail, vtail) if geom]
+        aero_ids = [geom for geom in [wing, htail, vtail, *extra_aero] if geom]
         thick_ids = [geom for geom in (fuselage, propeller) if geom]
         for geom_id in aero_ids:
             vsp.SetSetFlag(geom_id, self.cfg.aero_set, True)
@@ -1743,18 +2219,27 @@ class Engine:
         vsp.Update()
 
         # Reference quantities from the built wing.
-        s_ref = self._parm(vsp, wing, "TotalArea", "WingGeom") or spec["S_ref"]
+        s_ref = self._parm(vsp, wing, "TotalArea", "WingGeom") or wing_area_actual
         b_ref = self._parm(vsp, wing, "TotalSpan", "WingGeom") or span
         c_ref = self._parm(vsp, wing, "MAC", "WingGeom") or root_chord * 0.9
         sweep_rad = math.radians(spec["sweep"])
-        mac_span_frac = (1.0 / 6.0) * (1.0 + 2.0 * taper) / (1.0 + taper)
+        # 梯形翼平均气动弦展向位置 y_MAC = (b/2) * (1/3) * (1 + 2λ) / (1 + λ)
+        mac_span_frac = (1.0 / 3.0) * (1.0 + 2.0 * taper) / (1.0 + taper)
         x_mac_quarter = x_wing + (span * 0.5) * mac_span_frac * math.tan(sweep_rad) \
             + 0.25 * c_ref
+        if configuration == "tandem":
+            xcg_ref = x_mac_quarter + 0.35 * (tail_x - x_wing)
+        elif configuration == "canard":
+            xcg_ref = x_mac_quarter - 0.12 * fuselage_len
+        elif configuration == "flying_wing":
+            xcg_ref = x_mac_quarter - 0.08 * c_ref
+        else:
+            xcg_ref = x_mac_quarter
         refs = {
             "S_ref": round(s_ref, 6),
             "b_ref": round(b_ref, 6),
             "c_ref": round(c_ref, 6),
-            "xcg": round(x_mac_quarter, 6),
+            "xcg": round(xcg_ref, 6),
             "ycg": 0.0,
             "zcg": 0.0,
             "re_ref": 1.0e7,
@@ -1769,12 +2254,12 @@ class Engine:
             _safe_name(spec["name"], "uav") + ".vsp3")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            vsp.SetVSP3FileName(str(out_path))
-            vsp.WriteVSPFile(str(out_path), vsp.SET_ALL)
+            _vsp_write_file(vsp, out_path)
         except Exception as exc:  # noqa: BLE001
             raise ToolError(ERR_EXPORT_FAILED, "写入 .vsp3 失败: %s" % exc)
 
         derived = {
+            "configuration": configuration,
             "span_m": round(span, 6),
             "root_chord_m": round(root_chord, 6),
             "tip_chord_m": round(tip_chord, 6),
@@ -1784,7 +2269,7 @@ class Engine:
             "x_wing_m": round(x_wing, 6),
             "tail_x_m": round(tail_x, 6),
             "tail_arm_m": round(l_tail, 6),
-            "htail_area_m2": round(spec["Sh"], 6),
+            "htail_area_m2": round(sh_eff, 6),
             "vtail_area_m2": round(sv, 6),
         }
         spec["derived"] = derived
@@ -1817,17 +2302,41 @@ class Engine:
     # ------------------------------------------------------------------
     # Tool: openvsp_get_geometry
     # ------------------------------------------------------------------
+    def _resolve_workspace_path(self, raw_path, default_path: Path, *,
+                                field_name: str = "path") -> Path:
+        """解析路径并默认限制在 MCP workspace 目录内（防任意目录遍历/写入/删除）。"""
+        ws = Path(self.cfg.workdir).expanduser().resolve()
+        ws.mkdir(parents=True, exist_ok=True)
+        if raw_path:
+            cand = Path(str(raw_path)).expanduser()
+            if not cand.is_absolute():
+                cand = ws / cand
+            resolved = cand.resolve()
+        else:
+            resolved = default_path.resolve()
+        if not _truthy(os.environ.get("OPENVSP_MCP_ALLOW_EXTERNAL_PATHS")):
+            try:
+                resolved.relative_to(ws)
+            except ValueError:
+                raise ToolError(
+                    ERR_INVALID_PARAMS,
+                    "%s 必须位于服务器工作目录内 (%s)，收到: %s"
+                    % (field_name, ws, resolved),
+                )
+        return resolved
+
     def _tool_get_geometry(self, args):
         vsp = self._ensure_vsp()
         path = args.get("path")
         include_parms = bool(args.get("include_parms", True))
         if path:
-            model_path = Path(str(path)).expanduser()
+            model_path = self._resolve_workspace_path(
+                path, Path(self.cfg.workdir), field_name="path")
             if not model_path.is_file():
                 raise ToolError(ERR_IO, "模型文件不存在: %s" % model_path)
             try:
                 vsp.ClearVSPModel()
-                vsp.ReadVSPFile(str(model_path))
+                _vsp_read_file(vsp, model_path)
                 vsp.Update()
             except Exception as exc:  # noqa: BLE001
                 raise ToolError(ERR_IO, "读取 .vsp3 失败: %s" % exc)
@@ -2118,18 +2627,30 @@ class Engine:
 
         stem = _safe_name(self.state.get("model_name") or "model")
         output_dir = args.get("output_dir")
-        if output_dir:
-            out_dir = Path(str(output_dir)).expanduser().resolve()
-        else:
-            out_dir = (Path(self.cfg.workdir) / "vspaero" / ("%s_%s" % (stem, case))).resolve()
+        default_out = Path(self.cfg.workdir) / "vspaero" / ("%s_%s" % (stem, case))
+        out_dir = self._resolve_workspace_path(output_dir, default_out, field_name="output_dir")
         out_dir.mkdir(parents=True, exist_ok=True)
         self._clean_vspaero_outputs(out_dir, stem)
-        model_path = out_dir / (stem + ".vsp3")
+        stage_dir = None
+        if _is_ascii_path(out_dir) and _is_ascii_path(stem):
+            work_dir = out_dir
+            work_stem = stem
+        else:
+            stage_dir = _mcp_ascii_temp_root("openvsp_mcp_vspaero") / ("run_" + uuid.uuid4().hex[:8])
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            work_dir = stage_dir
+            work_stem = stem if _is_ascii_path(stem) else "model"
+
+        model_path = work_dir / (work_stem + ".vsp3")
+        final_model_path = out_dir / (stem + ".vsp3")
         vsp.SetVSP3FileName(str(model_path))
+        self.state["vsp3_path"] = str(final_model_path)
         vsp.Update()
         try:
             vsp.WriteVSPFile(str(model_path), vsp.SET_ALL)
         except Exception as exc:  # noqa: BLE001
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
             raise ToolError(ERR_ANALYSIS_FAILED, "写出分析用 .vsp3 失败: %s" % exc)
 
         self._configure_vspaero(vsp, thin_set, thick_set, refs, mach, vinf, rho,
@@ -2138,21 +2659,41 @@ class Engine:
                     "alpha=%s beta=%s mach=%s ncpu=%s",
              case, stem, solver, thin_set, thick_set, alpha, beta, mach, ncpu)
         try:
-            vsp.ExecAnalysis("VSPAEROComputeGeometry")
-        except Exception as exc:  # noqa: BLE001
-            raise ToolError(ERR_ANALYSIS_FAILED,
-                            "VSPAEROComputeGeometry 失败: %s（请检查几何是否有效）" % exc)
-        try:
-            vsp.ExecAnalysis("VSPAEROSweep")
-        except Exception as exc:  # noqa: BLE001
-            raise ToolError(ERR_ANALYSIS_FAILED, "VSPAEROSweep 失败: %s" % exc)
+            try:
+                vsp.ExecAnalysis("VSPAEROComputeGeometry")
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(ERR_ANALYSIS_FAILED,
+                                "VSPAEROComputeGeometry 失败: %s（请检查几何是否有效）" % exc)
+            try:
+                vsp.ExecAnalysis("VSPAEROSweep")
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(ERR_ANALYSIS_FAILED, "VSPAEROSweep 失败: %s" % exc)
+
+            if case == "stability":
+                if not self._run_vspaero_stab(work_dir, work_stem, ncpu):
+                    warnings.append("VSPAERO -stab 直接运行失败或超时；"
+                                    "稳定导数改用极曲线回归估计（SM/Xnp）。")
+
+            if stage_dir is not None:
+                for item in stage_dir.iterdir():
+                    if not item.is_file():
+                        continue
+                    dst_name = (
+                        stem + item.name[len(work_stem):]
+                        if item.name.startswith(work_stem)
+                        else item.name
+                    )
+                    try:
+                        shutil.copy2(item, out_dir / dst_name)
+                    except OSError as exc:
+                        warnings.append("回拷分析文件 %s 失败: %s" % (item.name, exc))
+                        _log(_WARN, "copy %s -> %s failed: %s", item, out_dir / dst_name, exc)
+        finally:
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
         polar_path = out_dir / (stem + ".polar")
         stab_path = out_dir / (stem + ".stab")
-        if case == "stability":
-            if not self._run_vspaero_stab(out_dir, stem, ncpu):
-                warnings.append("VSPAERO -stab 直接运行失败或超时；"
-                                "稳定导数改用极曲线回归估计（SM/Xnp）。")
         if not polar_path.is_file():
             raise ToolError(ERR_ANALYSIS_FAILED,
                             "VSPAERO 未生成 .polar 文件（%s）。可能是几何/参考量/求解设置问题。"
@@ -2166,6 +2707,15 @@ class Engine:
         if not raw_rows:
             raise ToolError(ERR_ANALYSIS_FAILED, ".polar 中没有有效的工况数据")
         rows = _normalise_polar_rows(raw_rows)
+        nonfinite_notes = [
+            f"alpha={r.get('alpha_deg')}: {','.join(r['nonfinite_columns'])}"
+            for r in rows if r.get("nonfinite_columns")
+        ]
+        if nonfinite_notes:
+            warnings.append("部分极线附属列为非有限值，已置空保留主指标: " + "; ".join(nonfinite_notes[:8]))
+        expected_points = int(alpha[2]) * int(beta[2])
+        if len(rows) < expected_points:
+            warnings.append(f"极线返回点数 ({len(rows)}) 少于请求点数 ({expected_points})，请检查求解收敛或原始 .polar 文件")
         summary = _polar_summary(rows, refs)
         if case == "beta":
             summary["beta_sweep"] = _beta_summary(rows)
@@ -2207,7 +2757,12 @@ class Engine:
             "sets": {"thin_set": thin_set, "thick_set": thick_set,
                      "symmetry": 0},
         }
-        files = {"dir": str(out_dir), "model": str(model_path)}
+        files = {
+            "dir": str(out_dir),
+            "model": str(final_model_path) if final_model_path.is_file() else None,
+        }
+        if not final_model_path.is_file():
+            warnings.append(f"最终模型文件不存在: {final_model_path}")
         for key, suffix in (("polar", ".polar"), ("stab", ".stab"),
                             ("history", ".history"), ("lod", ".lod"),
                             ("vspgeom", ".vspgeom"), ("vspaero_input", ".vspaero"),
@@ -2254,35 +2809,62 @@ class Engine:
     # ------------------------------------------------------------------
     def _tool_export(self, args):
         fmt = str(args.get("format") or "vsp3").strip().lower().lstrip(".")
-        if fmt not in ("vsp3", "stl", "csv"):
-            raise ToolError(ERR_INVALID_PARAMS, "format 必须是 vsp3 / stl / csv")
+        if fmt == "stp":
+            fmt = "step"
+        elif fmt == "igs":
+            fmt = "iges"
+        if fmt not in ("vsp3", "stl", "csv", "step", "iges", "obj"):
+            raise ToolError(ERR_INVALID_PARAMS,
+                            "format 必须是 vsp3 / stl / csv / step / iges / obj")
         vsp = self._ensure_model()
         stem = _safe_name(self.state.get("model_name") or "model")
         output_path = args.get("output_path")
-        if output_path:
-            out_path = Path(str(output_path)).expanduser()
-            if not out_path.is_absolute():
-                out_path = Path(self.cfg.workdir) / out_path
-        else:
-            out_path = Path(self.cfg.workdir) / "exports" / (stem + "." + fmt)
-        out_path = out_path.resolve()
+        default_export = Path(self.cfg.workdir) / "exports" / (stem + "." + fmt)
+        out_path = self._resolve_workspace_path(output_path, default_export, field_name="output_path")
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        expected_suffix = {"vsp3": ".vsp3", "stl": ".stl", "csv": ".csv"}[fmt]
-        if out_path.suffix.lower() != expected_suffix:
+        expected_suffix = {
+            "vsp3": ".vsp3", "stl": ".stl", "csv": ".csv",
+            "step": ".stp", "iges": ".igs", "obj": ".obj",
+        }[fmt]
+        if fmt == "step":
+            if out_path.suffix.lower() not in (".stp", ".step"):
+                out_path = out_path.with_suffix(".stp")
+        elif fmt == "iges":
+            if out_path.suffix.lower() not in (".igs", ".iges"):
+                out_path = out_path.with_suffix(".igs")
+        elif out_path.suffix.lower() != expected_suffix:
             out_path = out_path.with_suffix(expected_suffix)
         try:
             if fmt == "vsp3":
-                vsp.SetVSP3FileName(str(out_path))
                 vsp.Update()
-                vsp.WriteVSPFile(str(out_path), vsp.SET_ALL)
+                _vsp_write_file(vsp, out_path)
+                self.state["vsp3_path"] = str(out_path)
             elif fmt == "stl":
-                vsp.ExportFile(str(out_path), vsp.SET_ALL, vsp.EXPORT_STL)
+                _vsp_export_file(vsp, out_path, vsp.EXPORT_STL)
+            elif fmt == "step":
+                _vsp_export_file(vsp, out_path, vsp.EXPORT_STEP)
+            elif fmt == "iges":
+                _vsp_export_file(vsp, out_path, vsp.EXPORT_IGES)
+            elif fmt == "obj":
+                _vsp_export_file(vsp, out_path, vsp.EXPORT_OBJ)
             else:
+                stage_csv = None
+                csv_target = out_path
+                if not _is_ascii_path(out_path):
+                    stage_csv = _mcp_ascii_temp_root() / ("csv_" + uuid.uuid4().hex[:8])
+                    stage_csv.mkdir(parents=True, exist_ok=True)
+                    csv_target = stage_csv / "degen.csv"
                 try:
-                    vsp.SetComputationFileName(vsp.DEGEN_GEOM_CSV_TYPE, str(out_path))
-                except Exception:  # noqa: BLE001
-                    pass
-                vsp.ComputeDegenGeom(vsp.SET_ALL, vsp.DEGEN_GEOM_CSV_TYPE)
+                    try:
+                        vsp.SetComputationFileName(vsp.DEGEN_GEOM_CSV_TYPE, str(csv_target))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    vsp.ComputeDegenGeom(vsp.SET_ALL, vsp.DEGEN_GEOM_CSV_TYPE)
+                    if stage_csv is not None and csv_target.is_file():
+                        shutil.copy2(csv_target, out_path)
+                finally:
+                    if stage_csv is not None:
+                        shutil.rmtree(stage_csv, ignore_errors=True)
         except Exception as exc:  # noqa: BLE001
             raise ToolError(ERR_EXPORT_FAILED, "导出 %s 失败: %s" % (fmt, exc))
         if not out_path.is_file():
@@ -2333,7 +2915,7 @@ class Engine:
             "notes": notes,
         }
 
-    def _try_ai_report(self, ai, report_data, out_path):
+    def _try_ai_report(self, ai, report_data, out_path, title=None):
         report_module = _import_ai_report_module(ai)
         candidates = []
         for module in (report_module, ai):
@@ -2348,17 +2930,18 @@ class Engine:
             return None
         analysis = report_data.get("analysis")
         ai_analysis = _adapt_analysis_for_ai(analysis)
+        ai_reference = _adapt_reference_for_ai(report_data.get("reference"))
         payload = {
             "result": ai_analysis,
             "analysis": ai_analysis,
             "metrics": report_data.get("metrics"),
             "spec": report_data.get("spec"),
             "geometry": report_data.get("geometry"),
-            "reference": report_data.get("reference"),
+            "reference": ai_reference,
             "report_path": str(out_path),
             "output_path": str(out_path),
             "output_dir": str(out_path.parent),
-            "title": "OpenVSP 气动分析报告",
+            "title": str(title or "OpenVSP 气动分析报告"),
             "data": report_data,
         }
         for func in candidates:
@@ -2381,16 +2964,11 @@ class Engine:
 
     def _tool_generate_report(self, args):
         report_path = args.get("report_path")
-        if report_path:
-            out_path = Path(str(report_path)).expanduser()
-            if not out_path.is_absolute():
-                out_path = Path(self.cfg.workdir) / out_path
-        else:
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            stem = _safe_name(self.state.get("model_name") or "openvsp")
-            out_path = Path(self.cfg.workdir) / "reports" / (
-                "%s_aero_report_%s.docx" % (stem, stamp))
-        out_path = out_path.resolve()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stem = _safe_name(self.state.get("model_name") or "openvsp")
+        default_report = Path(self.cfg.workdir) / "reports" / (
+            "%s_aero_report_%s.docx" % (stem, stamp))
+        out_path = self._resolve_workspace_path(report_path, default_report, field_name="report_path")
         if out_path.suffix.lower() != ".docx":
             out_path = out_path.with_suffix(".docx")
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2400,7 +2978,7 @@ class Engine:
         engine_used = None
         ai = _load_ai_design(self.cfg)
         if ai is not None:
-            ai_path = self._try_ai_report(ai, report_data, out_path)
+            ai_path = self._try_ai_report(ai, report_data, out_path, title=title)
             if ai_path:
                 engine_used = "ai_design"
                 out_path = Path(ai_path)
@@ -2437,10 +3015,7 @@ class Engine:
     # ------------------------------------------------------------------
     def _tool_list_files(self, args):
         raw_dir = args.get("dir")
-        base = Path(str(raw_dir)).expanduser() if raw_dir else Path(self.cfg.workdir)
-        if not base.is_absolute():
-            base = Path(self.cfg.workdir) / base
-        base = base.resolve()
+        base = self._resolve_workspace_path(raw_dir, Path(self.cfg.workdir), field_name="dir")
         if not base.is_dir():
             raise ToolError(ERR_IO, "目录不存在: %s" % base)
         recursive = bool(args.get("recursive", False))
@@ -2481,19 +3056,30 @@ class Engine:
 
 _SPEC_SCHEMA_PROPERTIES = {
     "name": {"type": "string", "description": "模型名称（用于 .vsp3 文件名），默认 UAV"},
+    "configuration": {"type": "string", "enum": ["conventional", "vtail", "flying_wing", "canard", "tandem"],
+                      "description": "气动布局类型：conventional(常规尾翼)/vtail(V尾)/flying_wing(飞翼)/canard(鸭翼)/tandem(串列翼)，默认 conventional"},
     "S_ref": {"type": "number", "description": "机翼参考面积 S_ref，m²，默认 1.2"},
     "AR": {"type": "number", "description": "机翼展弦比 AR，默认 8（翼展 b = sqrt(AR*S_ref)）"},
     "taper": {"type": "number", "description": "机翼梢根比 0<taper<=1，默认 0.7"},
-    "sweep": {"type": "number", "description": "机翼前缘后掠角，deg，默认 2"},
+    "sweep": {"type": "number", "description": "机翼前缘后掠角，deg，默认 2（飞翼默认 24）"},
     "dihedral": {"type": "number", "description": "机翼上反角，deg，默认 3"},
     "cant": {"type": "number", "description": "机翼 cant（整翼绕 X 轴滚转），deg，默认 0"},
+    "twist_deg": {"type": "number", "description": "翼尖几何扭转角，deg，默认 0（飞翼默认 -4）"},
     "v_tail": {"type": "boolean", "description": "是否生成垂尾，默认 true"},
     "Sh": {"type": "number", "description": "平尾面积，m²，默认 0.18*S_ref"},
     "Vv": {"type": "number", "description": "垂尾容积系数 Vv，默认 0.05（Sv=Vv*S_ref*b/l_t）"},
+    "tail_dihedral": {"type": "number", "description": "V 尾上反角，deg（正值为正 V 尾，负值为倒 V 尾），默认 35"},
+    "winglet_enabled": {"type": "boolean", "description": "飞翼布局是否生成翼梢小翼，默认 flying_wing 为 true"},
+    "winglet_height_ratio": {"type": "number", "description": "翼梢小翼高度占半展长比，默认 0.14"},
+    "winglet_cant_deg": {"type": "number", "description": "翼梢小翼外倾角，deg，默认 82"},
+    "canard_area_ratio": {"type": "number", "description": "鸭翼面积占主翼面积比，默认 0.18"},
+    "canard_incidence_deg": {"type": "number", "description": "鸭翼相对主翼安装角，deg，默认 2.5"},
+    "tandem_area_ratio": {"type": "number", "description": "串列翼后翼/前翼面积比，默认 0.85"},
+    "tandem_decalage_deg": {"type": "number", "description": "串列翼前后翼安装角差，deg，默认 2.0"},
     "engine": {"type": "string", "description": "动力类型：none/electric/piston/turboprop/jet/turbofan 仅记录；tractor/pusher/propeller 额外生成螺旋桨几何（不参与 VLM）"},
     "fuselage_len": {"type": "number", "description": "机身长度，m，默认 0.45*翼展"},
     "fuselage_fineness": {"type": "number", "description": "机身长细比，默认 7"},
-    "include_fuselage": {"type": "boolean", "description": "是否生成机身（POD 体），默认 true"},
+    "include_fuselage": {"type": "boolean", "description": "是否生成机身（POD 体），默认常规/V尾/鸭翼/串列翼 true，飞翼 false"},
     "h_tail_AR": {"type": "number", "description": "平尾展弦比，默认 4"},
     "v_tail_AR": {"type": "number", "description": "垂尾展弦比，默认 2"},
     "tail_taper": {"type": "number", "description": "尾翼梢根比，默认 0.6"},
@@ -2526,9 +3112,9 @@ _TOOLS = [
     {
         "name": "openvsp_build_aircraft",
         "title": "生成飞机几何",
-        "description": "按参数 spec 生成常规布局小型飞机：机翼（梯形+后掠+上反+可选中/垂尾）"
-                       "+ 可选机身（POD）+ 可选螺旋桨。默认全薄面 VLM 配置，返回组件、参考量"
-                       "（S_ref/b_ref/c_ref/xcg）、派生尺寸与 .vsp3 路径。",
+        "description": "按参数 spec 生成常规/V尾/飞翼/鸭翼/串列翼五类布局飞机几何：机翼（梯形+后掠+上反+扭转）"
+                       "+ 对应尾翼/鸭翼/后翼/翼梢小翼 + 可选机身（POD）+ 可选螺旋桨。默认全薄面 VLM 配置，"
+                       "返回组件、参考量（S_ref/b_ref/c_ref/xcg）、派生尺寸与 .vsp3 路径。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2608,11 +3194,11 @@ _TOOLS = [
         "name": "openvsp_export",
         "title": "导出模型/网格",
         "description": "导出当前模型：format=vsp3（OpenVSP 工程）、stl（三角网格）、"
-                       "csv（DegenGeom 面板/分段几何数据）。",
+                       "csv（DegenGeom 面板/分段几何数据）、step/iges（CAD 曲面）、obj（网格）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "format": {"type": "string", "enum": ["vsp3", "stl", "csv"]},
+                "format": {"type": "string", "enum": ["vsp3", "stl", "csv", "step", "iges", "obj"]},
                 "output_path": {"type": "string", "description": "输出路径（默认 workspace/exports/）"},
             },
             "required": ["format"],
@@ -2798,7 +3384,7 @@ class McpServer:
                                         "Invalid Request: missing method")
         has_id = "id" in message
         message_id = message.get("id")
-        if message_id is not None and isinstance(message_id, (dict, list)):
+        if message_id is not None and (isinstance(message_id, bool) or not isinstance(message_id, (str, int, float))):
             return self._error_response(None, INVALID_REQUEST,
                                         "Invalid Request: id must be a string, number or null")
         params = message.get("params")

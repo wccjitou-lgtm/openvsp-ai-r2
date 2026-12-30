@@ -7,4 +7,8 @@ if (-not (Test-Path $Iscc)) {
 if (-not (Test-Path $Iscc)) { throw "ISCC.exe not found; install Inno Setup 6" }
 & $Iscc (Join-Path $PSScriptRoot "OpenVSP-AI-R2.iss")
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
-Write-Host "Installer written under dist\installer"
+$name = "OpenVSP-AI-V3.1-Setup.exe"
+$setup = Get-Item -LiteralPath (Join-Path $PSScriptRoot "..\dist\installer\$name")
+$hash = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+"$hash  $name" | Set-Content -LiteralPath ($setup.FullName + ".sha256") -Encoding ascii
+Write-Host "Built $name SHA256=$hash"

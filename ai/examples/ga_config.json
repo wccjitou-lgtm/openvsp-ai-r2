@@ -1,0 +1,43 @@
+{
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com",
+  "api_key": "",
+  "api_key_env": "OPENVSP_AI_API_KEY",
+  "model": "deepseek-flash",
+  "mode": "offline",
+  "max_iterations": 8,
+  "temperature": 0.3,
+  "output_dir": "outputs/ga_demo",
+  "template": "templates/design_report_template.docx",
+  "title": "遗传算法优化设计报告",
+  "prompt": "设计一架 50kg 级电动无人机：巡航高度 2000 m，速度范围 25-45 m/s，常规尾翼布局，翼展不超过 4.2 m，翼型 NACA 4412，要求巡航升阻比尽量高、纵向静稳定裕度 10%。",
+  "attachments": [
+    "attachments_demo/设计输入说明.docx",
+    "attachments_demo/设备参数表.xlsx"
+  ],
+  "task": "ga",
+  "ga": {
+    "population": 8,
+    "generations": 4,
+    "time_budget_s": 300,
+    "objective": "max_ld",
+    "max_evaluations": 40
+  },
+  "seed_model": "",
+  "case_model": "",
+  "operating_conditions": {},
+  "design": {
+    "aoa_start": -4.0,
+    "aoa_end": 10.0,
+    "aoa_npts": 8,
+    "wake_iters": 3,
+    "n_cpu": 4,
+    "stability": true,
+    "beta_list": [0.0]
+  },
+  "vsp": {
+    "openvsp_root": "D:\\Zcoding\\OpenVSP-3.51.3-win64",
+    "timeout_s": 300,
+    "export_formats": ["vsp3", "stl", "csv"]
+  }
+}

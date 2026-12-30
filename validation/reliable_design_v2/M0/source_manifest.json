@@ -1,16 +1,16 @@
 {
   "manifest_version": "1.0",
   "status": "draft_baseline_pending_review",
-  "created_at": "2026-11-02T13:56:35+08:00",
+  "created_at": "2026-11-02T16:42:48+08:00",
   "root": "D:\\Zcoding\\OpenVSP-R2",
   "environment": {
     "os": "Windows-11-10.0.26200-SP0",
-    "python_executable": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+    "python_executable": "<USER_HOME>\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
     "python_version": "3.13.3 (tags/v3.13.3:6280bb5, Apr  8 2025, 14:47:33) [MSC v.1943 64 bit (AMD64)]"
   },
   "openvsp_root": "D:\\Zcoding\\OpenVSP-3.51.3-win64",
   "openvsp_version": "3.51.3",
-  "file_count": 197,
+  "file_count": 199,
   "files": [
     {
       "path": "ai\\ai_design\\__init__.py",
@@ -49,13 +49,13 @@
     },
     {
       "path": "ai\\ai_design\\criteria.py",
-      "size": 16150,
-      "sha256": "923836901f47126af35550ec1979b88e807ec0c4cf626fcf507f59493ec5661d"
+      "size": 16527,
+      "sha256": "34bbeb8f8f713416b3fb373a9835e5a46e6a35bdc9fca0024ac9a227738cabf7"
     },
     {
       "path": "ai\\ai_design\\designer.py",
-      "size": 98481,
-      "sha256": "a339450fbed3f949dcbee8084ff273521f59b6184400da0218956b97bd1a1f15"
+      "size": 103706,
+      "sha256": "d0a088ac6a342acd07db659c019f21dca2bcb0f8cecb052f5ef3da6d8b847f6a"
     },
     {
       "path": "ai\\ai_design\\fuselage_rules.py",
@@ -79,8 +79,8 @@
     },
     {
       "path": "ai\\ai_design\\report.py",
-      "size": 65103,
-      "sha256": "19ba8b9ccaa1a9a83034f2feb995345ba3df77ce895ccd07d3e3577410f0ac8f"
+      "size": 67186,
+      "sha256": "483a404a1da0e73e7fdd70cec590f764329ec0100c69c29b07407ff4c17ed976"
     },
     {
       "path": "ai\\ai_design\\requirements.py",
@@ -99,13 +99,13 @@
     },
     {
       "path": "ai\\ai_design\\tools.py",
-      "size": 29925,
-      "sha256": "dfbdb5abcf679e90d5d75bcad80df65860ed917a8fd406d6e40485a90f1e2aa7"
+      "size": 30650,
+      "sha256": "b4bf46cc58ead7c13bbf3e1afe48f0027ddc9244f79a051289563f581b442a33"
     },
     {
       "path": "ai\\ai_design\\vsp_bridge.py",
-      "size": 84183,
-      "sha256": "5c48f70cc58a458a3b088cbb855a78121de585be900897407ab103da41f27706"
+      "size": 86764,
+      "sha256": "e7150d1a217357f3a713e3835c7745af15e61836cc099046f632b50162abb846"
     },
     {
       "path": "ai\\tests\\conftest.py",
@@ -164,8 +164,8 @@
     },
     {
       "path": "ai\\tests\\test_layouts.py",
-      "size": 1254,
-      "sha256": "fde34d4d71b90666d343129116ef1fe1cef1bfd69c901be59a552d5cfcbf3e63"
+      "size": 2335,
+      "sha256": "065684740eb59124c635b9a4c9fa175ca819b0713f18a85f1d4ba8d9a44658da"
     },
     {
       "path": "ai\\tests\\test_offline_e2e.py",
@@ -994,8 +994,18 @@
     },
     {
       "path": "scripts\\package_r2.py",
-      "size": 12294,
-      "sha256": "9128a374b1f1b14985f145aec6c9193be4109c9b1d01e2d1f031d36e3f09f123"
+      "size": 12322,
+      "sha256": "b80efe14ebcc8b018620e2bc14488f95c0a0f5772222ba608eeb292f817121af"
+    },
+    {
+      "path": "scripts\\prepare_github_repo.py",
+      "size": 3586,
+      "sha256": "a3ead36c505cea8491b75405d068e4257316a4d0f406ec435aa64c1e25f237b0"
+    },
+    {
+      "path": "scripts\\publish_repo_via_api.py",
+      "size": 3200,
+      "sha256": "694e150f903fa461962149fabc5801eb19f36ff2ef4613453e1ca6b7d5c5a147"
     }
   ]
 }

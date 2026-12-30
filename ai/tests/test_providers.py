@@ -189,3 +189,78 @@ def test_chat_bad_json(mock_server):
 def test_chat_empty_messages():
     with pytest.raises(ProviderError):
         providers.chat("http://127.0.0.1:1", "sk-test", "m", [])
+
+
+def test_agent_cli_probe_and_provider_rpc(mock_server):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    agent_script = Path(__file__).resolve().parents[1] / "ai_design_agent.py"
+
+    probe_proc = subprocess.run(
+        [sys.executable, str(agent_script), "--probe"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+        check=True,
+    )
+    assert "PROBE_VERSION=" in probe_proc.stdout
+    assert "PROBE_EXECUTABLE=" in probe_proc.stdout
+    assert "PROBE_MISSING=" in probe_proc.stdout
+
+    models_proc = subprocess.run(
+        [sys.executable, str(agent_script), "--provider-rpc"],
+        input=json.dumps({
+            "action": "list_models",
+            "base_url": mock_server,
+            "api_key": "sk-test",
+            "timeout": 5.0,
+        }),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+        check=True,
+    )
+    models_payload = json.loads(models_proc.stdout)
+    assert models_payload["ok"] is True
+    assert [item["id"] for item in models_payload["data"]] == ["mock-model-a", "mock-model-b"]
+
+    verify_proc = subprocess.run(
+        [sys.executable, str(agent_script), "--provider-rpc"],
+        input=json.dumps({
+            "action": "verify_key",
+            "base_url": mock_server,
+            "api_key": "sk-test",
+            "model": "mock-model-a",
+            "timeout": 5.0,
+        }),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+        check=True,
+    )
+    verify_payload = json.loads(verify_proc.stdout)
+    assert verify_payload["ok"] is True
+
+    bad_proc = subprocess.run(
+        [sys.executable, str(agent_script), "--provider-rpc"],
+        input=json.dumps({
+            "action": "verify_key",
+            "base_url": mock_server,
+            "api_key": "sk-secret-unauthorized",
+            "model": "mock-model-a",
+            "timeout": 5.0,
+        }),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+    )
+    assert bad_proc.returncode == 1
+    bad_payload = json.loads(bad_proc.stdout)
+    assert bad_payload["ok"] is False
+    assert "sk-secret-unauthorized" not in bad_proc.stdout

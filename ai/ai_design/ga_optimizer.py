@@ -39,6 +39,17 @@ from .vsp_bridge import (
 
 GENE_NAMES = ("wing_area_m2", "aspect_ratio", "taper_ratio",
               "sweep_deg", "dihedral_deg", "tail_scale")
+LAYOUT_GENE_NAMES: dict[str, tuple[str, ...]] = {
+    "conventional": GENE_NAMES,
+    "vtail": ("wing_area_m2", "aspect_ratio", "taper_ratio",
+              "sweep_deg", "tail_dihedral_deg", "tail_scale"),
+    "flying_wing": ("wing_area_m2", "aspect_ratio", "taper_ratio",
+                    "sweep_deg", "twist_deg", "winglet_scale"),
+    "canard": ("wing_area_m2", "aspect_ratio", "taper_ratio",
+               "sweep_deg", "canard_area_scale", "canard_incidence_deg"),
+    "tandem": ("wing_area_m2", "aspect_ratio", "taper_ratio",
+               "sweep_deg", "tandem_rear_scale", "tandem_decalage_deg"),
+}
 GENE_LABELS = {
     "wing_area_m2": "机翼面积 S (m²)",
     "aspect_ratio": "展弦比 AR",
@@ -46,10 +57,24 @@ GENE_LABELS = {
     "sweep_deg": "后掠角 (°)",
     "dihedral_deg": "上反角 (°)",
     "tail_scale": "尾翼面积比",
+    "tail_dihedral_deg": "V 尾上反角 (°)",
+    "twist_deg": "翼尖扭转角 (°)",
+    "winglet_scale": "翼梢小翼比例",
+    "canard_area_scale": "鸭翼面积比例",
+    "canard_incidence_deg": "鸭翼安装角 (°)",
+    "tandem_rear_scale": "串列后翼面积比例",
+    "tandem_decalage_deg": "串列翼安装角差 (°)",
 }
-VALID_OBJECTIVES = ("max_ld", "max_cl", "min_cd")
+
+
+def gene_names_for_config(configuration: str | None) -> tuple[str, ...]:
+    cfg = str(configuration or "conventional").strip().lower()
+    return LAYOUT_GENE_NAMES.get(cfg, GENE_NAMES)
+VALID_OBJECTIVES = ("max_ld", "max_endurance", "max_climb", "max_cl", "min_cd")
 OBJECTIVE_LABELS = {
     "max_ld": "巡航升阻比最大",
+    "max_endurance": "续航因子 CL^1.5/CD 最大",
+    "max_climb": "爬升综合因子最大",
     "max_cl": "最大升力系数最大",
     "min_cd": "巡航阻力系数最小",
 }
@@ -153,53 +178,107 @@ class GAConfig:
 # --------------------------------------------------------------------------- #
 # 几何 / 工况辅助
 # --------------------------------------------------------------------------- #
-def _genome_from_geometry(geometry: dict[str, Any]) -> dict[str, float]:
+def _genome_from_geometry(
+    geometry: dict[str, Any],
+    spec: DesignSpec | None = None,
+    gene_names: tuple[str, ...] | None = None,
+) -> dict[str, float]:
     wing = geometry.get("wing") or {}
     sizing = geometry.get("sizing") or {}
-    return {
+    cfg = str(geometry.get("configuration") or (getattr(spec, "configuration", "conventional") if spec else "conventional"))
+    names = gene_names or gene_names_for_config(cfg)
+    canard = geometry.get("canard") or {}
+    vtail = geometry.get("vtail") or {}
+    full_values = {
         "wing_area_m2": _num(sizing.get("area_m2"), _num(wing.get("area_m2"), 1.0)),
-        "aspect_ratio": _num(sizing.get("aspect_ratio"),
-                             _num(wing.get("aspect_ratio"), 8.0)),
-        "taper_ratio": _num(wing.get("taper_ratio"), 0.6),
+        "aspect_ratio": _num(sizing.get("aspect_ratio"), _num(wing.get("aspect_ratio"), 8.0)),
+        "taper_ratio": _num(wing.get("taper_ratio"), getattr(spec, "taper_ratio", 0.6) if spec else 0.6),
         "sweep_deg": _num(wing.get("sweep_deg"), 0.0),
         "dihedral_deg": _num(wing.get("dihedral_deg"), 2.0),
         "tail_scale": 1.0,
+        "tail_dihedral_deg": _num(vtail.get("dihedral_deg"), getattr(spec, "tail_dihedral_deg", 40.0) if spec else 40.0),
+        "twist_deg": _num(wing.get("twist_deg"), -4.0 if cfg == "flying_wing" else 0.0),
+        "winglet_scale": _num(getattr(spec, "winglet_scale", 1.0) if spec else 1.0, 1.0),
+        "canard_area_scale": _num(getattr(spec, "canard_area_scale", 1.0) if spec else 1.0, 1.0),
+        "canard_incidence_deg": _num(canard.get("incidence_deg"), getattr(spec, "canard_incidence_deg", 3.5) if spec else 3.5),
+        "tandem_rear_scale": _num(getattr(spec, "tandem_rear_scale", 1.0) if spec else 1.0, 1.0),
+        "tandem_decalage_deg": _num(wing.get("incidence_deg"), getattr(spec, "tandem_decalage_deg", 1.3) if spec else 1.3),
     }
+    return {name: float(full_values[name]) for name in names}
 
 
 def genome_to_optimization(genome: dict[str, float]) -> dict[str, float]:
     """把基因转换为 ``designer.size_aircraft`` 的 optimization 覆盖参数。"""
-    return {
-        "wing_area_m2": round(float(genome["wing_area_m2"]), 4),
-        "aspect_ratio": round(float(genome["aspect_ratio"]), 4),
-        "taper_ratio": round(float(genome["taper_ratio"]), 4),
-        "sweep_deg": round(float(genome["sweep_deg"]), 3),
-        "dihedral_deg": round(float(genome["dihedral_deg"]), 3),
-        "tail_scale": round(float(genome["tail_scale"]), 4),
+    digits = {
+        "wing_area_m2": 4, "aspect_ratio": 4, "taper_ratio": 4,
+        "sweep_deg": 3, "dihedral_deg": 3, "tail_scale": 4,
+        "tail_dihedral_deg": 2, "twist_deg": 2, "winglet_scale": 3,
+        "canard_area_scale": 3, "canard_incidence_deg": 2,
+        "tandem_rear_scale": 3, "tandem_decalage_deg": 2,
     }
+    out: dict[str, float] = {}
+    for key, val in genome.items():
+        if key in digits and val is not None:
+            out[key] = round(float(val), digits[key])
+    return out
 
 
 def make_genome_bounds(baseline: dict[str, float], spec: DesignSpec
                        ) -> dict[str, dict[str, float]]:
-    """以基线为中心生成变量边界（含翼展上限等约束裁剪）。"""
+    """以基线为中心生成构型自适应变量边界（含翼展上限等约束裁剪）。"""
+    cfg = str(getattr(spec, "configuration", "conventional") or "conventional")
+    names = tuple(baseline.keys()) if baseline else gene_names_for_config(cfg)
     span_limit = float(spec.max_span_m) if spec.max_span_m else float("inf")
-    area_base = max(float(baseline["wing_area_m2"]), 0.05)
-    ar_base = max(float(baseline["aspect_ratio"]), 1.0)
+    area_base = max(float(baseline.get("wing_area_m2", 1.0)), 0.05)
+    ar_base = max(float(baseline.get("aspect_ratio", 8.0)), 1.0)
     bounds: dict[str, dict[str, float]] = {}
-    bounds["wing_area_m2"] = {"low": area_base * 0.80, "high": area_base * 1.20}
-    ar_high = ar_base * 1.35
-    if span_limit < float("inf"):
-        ar_high = min(ar_high, (span_limit ** 2) / max(bounds["wing_area_m2"]["low"], 1e-6))
-    bounds["aspect_ratio"] = {"low": max(3.0, ar_base * 0.75),
-                              "high": max(ar_base * 0.76, min(16.0, ar_high))}
-    bounds["taper_ratio"] = {"low": 0.30, "high": 0.85}
-    bounds["sweep_deg"] = {"low": -5.0, "high": 20.0}
-    bounds["dihedral_deg"] = {"low": 0.0, "high": 8.0}
-    bounds["tail_scale"] = {"low": 0.60, "high": 1.50}
+
+    if "wing_area_m2" in names:
+        bounds["wing_area_m2"] = {"low": area_base * 0.80, "high": area_base * 1.20}
+    if "aspect_ratio" in names:
+        ar_low_area = bounds.get("wing_area_m2", {}).get("low", area_base)
+        ar_high = ar_base * 1.35
+        if span_limit < float("inf"):
+            ar_high = min(ar_high, (span_limit ** 2) / max(ar_low_area, 1e-6))
+        ar_cap = 11.0 if cfg == "flying_wing" else 16.0
+        bounds["aspect_ratio"] = {"low": max(3.0, ar_base * 0.75),
+                                  "high": max(ar_base * 0.76, min(ar_cap, ar_high))}
+    if "taper_ratio" in names:
+        bounds["taper_ratio"] = {"low": 0.30, "high": 0.85}
+    if "sweep_deg" in names:
+        if cfg == "flying_wing":
+            bounds["sweep_deg"] = {"low": 14.0, "high": 35.0}
+        else:
+            # 除非用户显式要求前掠角，否则默认不探索负前掠角
+            sw_lo = min(0.0, float(getattr(spec, "sweep_deg", 0.0) or 0.0))
+            bounds["sweep_deg"] = {"low": sw_lo, "high": 20.0}
+    if "dihedral_deg" in names:
+        bounds["dihedral_deg"] = {"low": 0.0, "high": 8.0}
+    if "tail_scale" in names:
+        bounds["tail_scale"] = {"low": 0.60, "high": 1.50}
+    if "tail_dihedral_deg" in names:
+        if float(getattr(spec, "tail_dihedral_deg", 40.0) or 40.0) < 0.0:
+            bounds["tail_dihedral_deg"] = {"low": -55.0, "high": -25.0}
+        else:
+            bounds["tail_dihedral_deg"] = {"low": 25.0, "high": 55.0}
+    if "twist_deg" in names:
+        bounds["twist_deg"] = {"low": -8.0, "high": -1.0 if cfg == "flying_wing" else 0.0}
+    if "winglet_scale" in names:
+        bounds["winglet_scale"] = {"low": 0.70, "high": 1.80}
+    if "canard_area_scale" in names:
+        bounds["canard_area_scale"] = {"low": 0.65, "high": 1.50}
+    if "canard_incidence_deg" in names:
+        bounds["canard_incidence_deg"] = {"low": 1.0, "high": 6.0}
+    if "tandem_rear_scale" in names:
+        bounds["tandem_rear_scale"] = {"low": 0.70, "high": 1.25}
+    if "tandem_decalage_deg" in names:
+        bounds["tandem_decalage_deg"] = {"low": 1.0, "high": 4.5}
+
     for name, item in bounds.items():
-        item["low"] = min(item["low"], float(baseline[name]))
-        item["high"] = max(item["high"], float(baseline[name]))
-        item["baseline"] = float(baseline[name])
+        base_v = float(baseline[name])
+        item["low"] = min(item["low"], base_v)
+        item["high"] = max(item["high"], base_v)
+        item["baseline"] = base_v
     return bounds
 
 
@@ -225,7 +304,10 @@ def build_operating_conditions(spec: DesignSpec,
 
 
 def _fit_polar_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """对少量 polar 点拟合 CL(α) 直线与 CD(CL) 二次曲线。"""
+    """对少量 polar 点拟合 CL(α) 直线与物理安全的 CD(CL) 极曲线。
+
+    防止少量点或非凸拟合在插值/外推时给出负阻力或极小 CD（如 1e-4）导致虚高 L/D。
+    """
     alphas: list[float] = []
     lifts: list[float] = []
     drags: list[float] = []
@@ -242,13 +324,31 @@ def _fit_polar_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             drag = float(row.get("CDtot", row.get("CD")))
         except (TypeError, ValueError):
             continue
-        if any(math.isnan(value) for value in (alpha, lift, drag)):
+        if any(not math.isfinite(value) for value in (alpha, lift, drag)) or drag <= 0.0:
             continue
         alphas.append(alpha)
         lifts.append(lift)
         drags.append(drag)
     if len(alphas) < 2:
         return {"ok": False, "error": "有效 polar 点不足", "count": len(alphas)}
+
+    pairs = sorted(zip(lifts, drags), key=lambda p: p[0])
+    min_cd_obs = max(min(drags), 0.004)
+    cd_floor = max(0.55 * min_cd_obs, 0.004)
+
+    def _interp_cd(cl_target: float) -> float:
+        if cl_target <= pairs[0][0]:
+            extra = (pairs[0][0] - cl_target) ** 2 * 0.04
+            return max(pairs[0][1] + extra, cd_floor)
+        if cl_target >= pairs[-1][0]:
+            extra = (cl_target - pairs[-1][0]) ** 2 * 0.06
+            return max(pairs[-1][1] + extra, cd_floor)
+        for (c0, d0), (c1, d1) in zip(pairs, pairs[1:]):
+            if c0 <= cl_target <= c1 and abs(c1 - c0) > 1e-9:
+                t = (cl_target - c0) / (c1 - c0)
+                return max(d0 + t * (d1 - d0), cd_floor)
+        return max(pairs[-1][1], cd_floor)
+
     try:
         import numpy as np
 
@@ -256,26 +356,44 @@ def _fit_polar_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         cl_array = np.asarray(lifts, dtype=float)
         cd_array = np.asarray(drags, dtype=float)
         slope, intercept = np.polyfit(alpha_array, cl_array, 1)
-        cd_coeffs = np.polyfit(cl_array, cd_array, 2)
         cl_max = float(np.max(cl_array))
         alpha_cl_max = float(alpha_array[int(np.argmax(cl_array))])
-        coefficient = dict(zip(("cd_k", "cd_linear", "cd0"), [float(v) for v in cd_coeffs]))
+
+        use_quad = False
+        cd_k = 0.04
+        cd_lin = 0.0
+        cd0 = min_cd_obs
+        if len(alphas) >= 3:
+            cd_coeffs = np.polyfit(cl_array, cd_array, 2)
+            k_cand, lin_cand, c0_cand = [float(v) for v in cd_coeffs]
+            # 物理凸性校核：诱导阻力曲率 k 必须为正且不过大，最低点 CD 不能跌破物理下限
+            if 0.005 <= k_cand <= 0.50:
+                cl_vertex = -lin_cand / (2.0 * k_cand)
+                cd_vertex = c0_cand - (lin_cand ** 2) / (4.0 * k_cand)
+                if cd_vertex >= cd_floor and abs(cl_vertex) <= 1.5:
+                    cd_k, cd_lin, cd0 = k_cand, lin_cand, c0_cand
+                    use_quad = True
+
+        def _cd_at(cl: float) -> float:
+            if use_quad:
+                val = cd_k * cl * cl + cd_lin * cl + cd0
+                return max(float(val), cd_floor)
+            return _interp_cd(cl)
+
         return {
             "ok": True,
             "count": len(alphas),
             "cl_alpha_per_deg": float(slope),
             "cl_alpha_per_rad": float(slope) * 180.0 / math.pi,
             "cl0": float(intercept),
-            "cd0": coefficient["cd0"],
-            "cd_k": coefficient["cd_k"],
+            "cd0": float(cd0),
+            "cd_k": float(cd_k),
+            "convex_quadratic": use_quad,
             "cl_max_polar": cl_max,
             "alpha_at_cl_max_deg": alpha_cl_max,
-            "cd_at": lambda cl: (coefficient["cd_k"] * cl ** 2
-                                 + coefficient["cd_linear"] * cl
-                                 + coefficient["cd0"]),
+            "cd_at": _cd_at,
         }
     except Exception as exc:  # pragma: no cover - numpy 之外兜底
-        # 手动最小二乘降级
         n = len(alphas)
         sum_a = sum(alphas)
         sum_cl = sum(lifts)
@@ -285,18 +403,18 @@ def _fit_polar_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         slope = ((n * sum_ac - sum_a * sum_cl) / denominator
                  if abs(denominator) > 1e-12 else 0.0)
         intercept = (sum_cl - slope * sum_a) / n
-        cd0 = sum(drags) / n
         return {
             "ok": True,
             "count": n,
             "cl_alpha_per_deg": slope,
             "cl_alpha_per_rad": slope * 180.0 / math.pi,
             "cl0": intercept,
-            "cd0": cd0,
-            "cd_k": 0.0,
+            "cd0": min_cd_obs,
+            "cd_k": 0.05,
+            "convex_quadratic": False,
             "cl_max_polar": max(lifts),
             "alpha_at_cl_max_deg": alphas[lifts.index(max(lifts))],
-            "cd_at": lambda cl: cd0 + 0.05 * cl * cl,
+            "cd_at": _interp_cd,
             "degraded": str(exc),
         }
 
@@ -310,8 +428,11 @@ class GAOptimizer:
     def __init__(self, config: AIConfig, spec: DesignSpec, bridge: VSPBridge,
                  logger: Logger, output_dir: str | Path,
                  designer: Designer | None = None,
-                 evaluator: Callable[[dict[str, float], int, Path], dict[str, Any]] | None = None):
+                 evaluator: Callable[[dict[str, float], int, Path], dict[str, Any]] | None = None,
+                 provider_chat: Callable[..., dict[str, Any]] | None = None):
         self.config = config
+        self.provider_chat = provider_chat
+        self.llm_bounds_error = None
         self.spec = spec
         self.bridge = bridge
         self.logger = logger
@@ -331,9 +452,10 @@ class GAOptimizer:
                 spec.speed_min_ms = spec.speed_cruise_ms
             if spec.speed_cruise_ms > spec.speed_max_ms:
                 spec.speed_max_ms = spec.speed_cruise_ms
-        # 基线几何 & 基因
+        # 基线几何 & 构型自适应基因
+        self.gene_names = gene_names_for_config(getattr(spec, "configuration", "conventional"))
         self.baseline_geometry = size_aircraft(spec)
-        self.baseline_genome = _genome_from_geometry(self.baseline_geometry)
+        self.baseline_genome = _genome_from_geometry(self.baseline_geometry, spec=spec, gene_names=self.gene_names)
         self.seed_model: str | None = None
         self.seed_parameters: dict[str, Any] | None = None
         #: case_model（上传案例）优先作为 GA 基线，其次 seed_model
@@ -342,9 +464,27 @@ class GAOptimizer:
         self.based_on_case: bool = False
         self.baseline_source: str = "design_spec"
         self._load_seed_model()
+        # 锁定 GA 期间使用的翼型，避免 GA 迭代与最终重建使用不同翼型（确保飞翼 GA 使用反射翼型）
+        if not getattr(spec, "airfoil_locked", False):
+            try:
+                from .airfoils import select_airfoil
+                sel = select_airfoil(spec, self.baseline_geometry, self.logger)
+                if sel and sel.get("name"):
+                    spec.airfoil_root = sel["name"]
+                    spec.airfoil_locked = True
+                    self.baseline_geometry.setdefault("wing", {})["airfoil"] = sel["name"]
+                    if isinstance(self.baseline_geometry.get("tandem_wing"), dict):
+                        self.baseline_geometry["tandem_wing"]["airfoil"] = sel["name"]
+                    if self.designer is not None:
+                        self.designer.airfoil_locked = True
+                        self.designer.airfoil_selection = sel
+            except Exception as exc:
+                self.logger.warn(f"GA 自动选翼型失败（沿用默认翼型）: {exc}")
         self.bounds = make_genome_bounds(self.baseline_genome, spec)
-        if self.ga.llm_bounds:
+        if self.ga.llm_bounds and self.config.can_use_llm:
             self._suggest_bounds_with_llm()
+        elif self.ga.llm_bounds and not self.config.can_use_llm:
+            self.logger.warn("离线或无可用 API Key，已跳过 GA LLM 边界建议")
         self._rng = random.Random(self.ga.seed)
         self._evaluator = evaluator
         self._cache: dict[tuple, dict[str, Any]] = {}
@@ -354,11 +494,17 @@ class GAOptimizer:
         self.span_limit = (float(spec.max_span_m) if spec.max_span_m
                            else float("inf"))
         weight = spec.mtow_kg * GRAVITY
-        area = float(self.baseline_geometry["sizing"]["area_m2"])
+        eff_area = float(
+            self.baseline_geometry["sizing"].get("effective_lifting_area_m2")
+            or self.baseline_geometry["sizing"]["area_m2"]
+        )
         velocity = float(self.operating_conditions["speed_cruise_ms"])
         rho = float(self.operating_conditions["density_kgm3"])
-        self._cruise_cl = weight / max(0.5 * rho * velocity ** 2 * area, 1e-9)
-        self._clmax_effective = max(spec.clmax * 0.92, 0.7)
+        self._cruise_cl = weight / max(0.5 * rho * velocity ** 2 * eff_area, 1e-9)
+        self._clmax_effective = float(
+            (self.baseline_geometry.get("sizing") or {}).get("clmax_effective")
+            or max(spec.clmax * 0.92, 0.7)
+        )
 
     # ------------------------------------------------------------------ 初始化
     def _load_seed_model(self) -> None:
@@ -404,16 +550,43 @@ class GAOptimizer:
                                      ("taper_ratio", "taper_ratio"),
                                      ("sweep_deg", "sweep_deg"),
                                      ("dihedral_deg", "dihedral_deg")):
+            if gene_key not in self.gene_names:
+                continue
             value = _num(wing.get(source_key), float("nan"))
             if not (math.isnan(value) or math.isinf(value)):
                 genome[gene_key] = float(value)
-        genome["wing_area_m2"] = _clamp(genome["wing_area_m2"], 0.05, 500.0)
-        genome["aspect_ratio"] = _clamp(genome["aspect_ratio"], 2.0, 20.0)
-        genome["taper_ratio"] = _clamp(genome["taper_ratio"], 0.2, 0.95)
-        genome["sweep_deg"] = _clamp(genome["sweep_deg"], -20.0, 40.0)
-        genome["dihedral_deg"] = _clamp(genome["dihedral_deg"], -5.0, 15.0)
-        genome["tail_scale"] = 1.0
+        if "wing_area_m2" in genome:
+            genome["wing_area_m2"] = _clamp(genome["wing_area_m2"], 0.05, 500.0)
+        if "aspect_ratio" in genome:
+            genome["aspect_ratio"] = _clamp(genome["aspect_ratio"], 2.0, 20.0)
+        if "taper_ratio" in genome:
+            genome["taper_ratio"] = _clamp(genome["taper_ratio"], 0.2, 0.95)
+        if "sweep_deg" in genome:
+            genome["sweep_deg"] = _clamp(genome["sweep_deg"], -20.0, 40.0)
+        if "dihedral_deg" in genome:
+            genome["dihedral_deg"] = _clamp(genome["dihedral_deg"], -5.0, 15.0)
+        if "tail_scale" in genome:
+            genome["tail_scale"] = 1.0
         self.baseline_genome = genome
+        try:
+            if self.based_on_case and isinstance(self.case_parameters, dict):
+                from .designer import apply_case_baseline
+                apply_case_baseline(self.spec, self.case_parameters)
+            self.baseline_geometry = size_aircraft(self.spec, genome_to_optimization(genome))
+            # 同步更新基线巡航 CL 与 CLmax_eff（避免 seed_model 覆盖翼面积/后掠后失真）
+            base_sref = float((self.baseline_geometry.get("sizing") or {}).get("effective_lifting_area_m2")
+                              or (self.baseline_geometry.get("sizing") or {}).get("area_m2")
+                              or genome.get("wing_area_m2") or 1.0)
+            q_cr = 0.5 * float(self.operating_conditions["density_kgm3"]) * (
+                float(self.operating_conditions["speed_cruise_ms"]) ** 2
+            )
+            self._cruise_cl = (self.spec.mtow_kg * GRAVITY) / max(q_cr * base_sref, 1e-6)
+            self._clmax_effective = float(
+                (self.baseline_geometry.get("sizing") or {}).get("clmax_effective")
+                or max(self.spec.clmax * 0.92, 0.7)
+            )
+        except Exception as exc:
+            self.logger.warn(f"同步 {self.baseline_source} 基线几何/CL 失败: {exc}")
         fuselage = params.get("fuselage") if isinstance(params.get("fuselage"),
                                                         dict) else {}
         source_label = ("上传案例 case_model" if self.based_on_case
@@ -425,7 +598,9 @@ class GAOptimizer:
             f"机身 L={fuselage.get('length_m')} m")
 
     def _suggest_bounds_with_llm(self) -> None:
-        """可选：让 LLM 给出参数边界建议（失败自动忽略，不影响 GA 主流程）。"""
+        """可选：让 LLM 给出参数边界建议（受 --offline 严格约束，失败自动忽略）。"""
+        if not self.config.can_use_llm:
+            return
         try:
             from . import providers
 
@@ -436,7 +611,7 @@ class GAOptimizer:
                          "altitude_m": self.spec.altitude_m,
                          "speed_cruise_ms": self.spec.speed_cruise_ms,
                          "configuration": self.spec.configuration},
-                "variables": list(GENE_NAMES),
+                "variables": list(self.gene_names),
             }
             messages = [
                 {"role": "system", "content": "你是飞行器气动优化专家，只输出 JSON。"},
@@ -446,7 +621,7 @@ class GAOptimizer:
                     "{\"wing_area_m2\":{\"min\":0.8,\"max\":1.2}, ...}。基线：" +
                     json.dumps(payload, ensure_ascii=False))},
             ]
-            response = providers.chat(
+            response = (self.provider_chat or providers.chat)(
                 self.config.base_url, self.config.effective_api_key,
                 self.config.model, messages, temperature=0.2,
                 timeout=min(self.config.timeout, 60.0))
@@ -463,23 +638,35 @@ class GAOptimizer:
                 low_factor = _clamp(_num(item.get("min"), 0.8), 0.5, 1.0)
                 high_factor = _clamp(_num(item.get("max"), 1.2), 1.0, 2.0)
                 center = float(self.bounds[name]["baseline"])
-                self.bounds[name]["low"] = min(self.bounds[name]["low"],
-                                               center * low_factor)
-                self.bounds[name]["high"] = max(self.bounds[name]["high"],
-                                                center * high_factor)
+                abs_center = abs(center)
+                if abs_center > 1e-9:
+                    cand_low = center - abs_center * (1.0 - low_factor)
+                    cand_high = center + abs_center * (high_factor - 1.0)
+                    self.bounds[name]["low"] = min(self.bounds[name]["low"], cand_low)
+                    self.bounds[name]["high"] = max(self.bounds[name]["high"], cand_high)
                 applied[name] = [round(low_factor, 2), round(high_factor, 2)]
             if applied:
                 self.logger.status(f"LLM 参数边界建议（参考，不强制）: {applied}")
+            else:
+                raise ValueError("无有效边界建议")
         except Exception as exc:
-            self.logger.warn(f"LLM 参数边界建议不可用（忽略，不影响 GA）: {exc}")
+            if self.config.mode == "llm":
+                raise
+            self.llm_bounds_error = f"LLM 参数边界建议不可用: {type(exc).__name__}"
+            self.logger.warn(self.llm_bounds_error)
 
     # ------------------------------------------------------------------ 评估
     def _genome_key(self, genome: dict[str, float]) -> tuple:
-        return tuple(round(float(genome.get(name, 0.0)), 4) for name in GENE_NAMES)
+        return tuple(round(float(genome.get(name, 0.0)), 4) for name in self.gene_names)
 
-    def _aoa_list(self) -> list[float]:
+    def _aoa_list(self, cl_cruise_est: float | None = None) -> list[float]:
+        """按个体巡航 CL 动态居中迎角扫掠窗口，避免高速/高载或慢速大 CL 偏离极曲线包线。"""
         npts = max(3, self.ga.aoa_npts)
-        start, end = -2.0, 6.0
+        cl_est = float(cl_cruise_est) if cl_cruise_est is not None else self._cruise_cl
+        # 粗估巡航迎角：常见弯度翼型 α0 ≈ -2.5°, CLα ≈ 0.085/deg
+        alpha_center = _clamp((cl_est - 0.22) / 0.085, -1.0, 9.0)
+        start = _clamp(alpha_center - 3.5, -4.0, 4.0)
+        end = _clamp(alpha_center + 4.5, start + 5.0, 14.0)
         return [round(start + index * (end - start) / (npts - 1), 3)
                 for index in range(npts)]
 
@@ -495,56 +682,108 @@ class GAOptimizer:
         scored = self._score(dict(result))
         return scored
 
-    def _score(self, result: dict[str, Any]) -> dict[str, Any]:
-        """计算目标值、约束惩罚与适应度。
+    def _rank_key(self, item: dict[str, Any] | None) -> tuple[int, float, float]:
+        """Deb 可行性优先排序键：可行解永远优于不可行解；不可行解按违约量更小者优先。"""
+        if not item or not item.get("ok"):
+            return (0, -1.0e9, -1.0e9)
+        feasible = bool(item.get("feasible", False))
+        fitness = _num(item.get("fitness"), -1.0e9)
+        total_v = _num(item.get("total_violation"), 1.0e6)
+        obj = _num(item.get("objective_value"), -1.0e9)
+        if feasible:
+            return (2, fitness, obj)
+        return (1, -total_v, fitness)
 
-        静稳定裕度使用"可达到值"：GA 个体只评估气动，重心在最终设计阶段由
-        ``Xcg = Xnp − SM_target·MAC`` 解析确定；因此先按设计流程的重心允许范围
-        求解可达 SM，再对超出目标容差的部分惩罚，避免对所有个体施加同一偏差惩罚。
-        """
+    def _score(self, result: dict[str, Any]) -> dict[str, Any]:
+        """计算目标值、约束违约度、可行性标志与适应度（兼容 Deb 可行性优先与惩罚接口）。"""
         result.setdefault("genome", {})
         if not result.get("ok"):
             result["objective_value"] = -1.0e6
             result["penalty"] = 1.0e6
             result["fitness"] = -2.0e6
+            result["feasible"] = False
+            result["total_violation"] = 1.0e6
             return result
         objective = self.ga.objective
+        cl_cruise = _num(result.get("cl_cruise"), 0.0)
+        cd_cruise = max(_num(result.get("cd_cruise"), 1.0), 1e-4)
+        cruise_ld = _num(result.get("cruise_ld"), cl_cruise / cd_cruise if cd_cruise > 0 else 0.0)
         if objective == "max_ld":
-            value = _num(result.get("cruise_ld"), 0.0)
+            value = cruise_ld
+        elif objective == "max_endurance":
+            value = (max(cl_cruise, 0.0) ** 1.5) / cd_cruise
+        elif objective == "max_climb":
+            area_v = max(_num(result.get("area_m2"), 1.0), 0.1)
+            span_v = _num(result.get("span_m"), math.sqrt(area_v * 8.0))
+            value = ((max(cl_cruise, 0.0) ** 1.5) / cd_cruise) * (1.0 + 0.02 * (span_v / math.sqrt(area_v)))
         elif objective == "max_cl":
             value = _num(result.get("clmax"), 0.0)
         else:  # min_cd
-            value = -1000.0 * _num(result.get("cd_cruise"), 1.0)
+            value = -1000.0 * cd_cruise
         span = _num(result.get("span_m"), 0.0)
         span_excess = 0.0
         if self.span_limit < float("inf") and span > 0:
             span_excess = max(0.0, span / self.span_limit - 1.0)
-        cl_cruise = _num(result.get("cl_cruise"), 0.0)
-        stall_excess = max(0.0, cl_cruise / self._clmax_effective - 0.95)
+        clmax_eff = max(0.2, _num(result.get("clmax_effective"), self._clmax_effective))
+        stall_excess = max(0.0, cl_cruise / clmax_eff - 0.95)
+        # 若用户显式声明了失速速度上限，按有效总升力面积（兼顾串列翼/鸭翼双升力面）复核失速速度
+        explicit_stall = getattr(self.spec, "stall_speed_max_ms", None)
+        eff_area_m2 = _num(result.get("effective_lifting_area_m2"), _num(result.get("area_m2"), 0.0))
+        if explicit_stall and eff_area_m2 > 0:
+            rho = float(self.operating_conditions["density_kgm3"])
+            weight = float(self.spec.mtow_kg) * GRAVITY
+            cl_stall_req = weight / max(0.5 * rho * (float(explicit_stall) ** 2) * eff_area_m2, 1e-9)
+            stall_excess = max(stall_excess, max(0.0, cl_stall_req / clmax_eff - 1.0))
         sm_achievable = self._achievable_static_margin(result)
         result["sm_achievable"] = (round(sm_achievable, 4)
                                    if sm_achievable is not None else None)
         device = result.get("sm")
-        deviation_text = None
         if sm_achievable is None:
             sm_excess = 0.02  # 未取到 SM 的轻微惩罚
             deviation = None
         else:
             deviation = abs(sm_achievable - float(self.spec.static_margin))
             sm_excess = max(0.0, deviation - self.ga.sm_tolerance)
-        penalty = 80.0 * span_excess + 600.0 * stall_excess + 400.0 * sm_excess
+        # 巡航零舵偏配平软约束（防止 GA 将飞翼扭转/鸭翼安装角推到 0° 导致无法配平）
+        cm_cr = result.get("cm_at_cruise")
+        trim_excess = 0.0
+        if isinstance(cm_cr, (int, float)) and math.isfinite(float(cm_cr)):
+            trim_excess = max(0.0, abs(float(cm_cr)) - 0.08)
+        # 航向尾容/小翼有效容积底线（防止 GA 无限缩小小翼或压平 V 尾导致航向失稳）
+        yaw_vol = result.get("yaw_volume_coeff")
+        yaw_excess = 0.0
+        if isinstance(yaw_vol, (int, float)) and math.isfinite(float(yaw_vol)):
+            cfg = str(getattr(self.spec, "configuration", "conventional") or "conventional")
+            yaw_floor = 0.015 if cfg == "flying_wing" else 0.022
+            yaw_excess = max(0.0, yaw_floor - float(yaw_vol))
+        penalty = (
+            80.0 * span_excess
+            + 600.0 * stall_excess
+            + 400.0 * sm_excess
+            + 120.0 * trim_excess
+            + 400.0 * yaw_excess
+        )
+        total_violation = span_excess + stall_excess + sm_excess + yaw_excess
+        feasible = total_violation <= 1e-6
         result["objective_value"] = round(value, 5)
         result["penalty"] = round(penalty, 5)
         result["fitness"] = round(value - penalty, 5)
+        result["feasible"] = feasible
+        result["total_violation"] = round(total_violation, 6)
         result["constraints"] = {
             "span_excess": round(span_excess, 5),
             "stall_excess": round(stall_excess, 5),
             "sm_excess": round(sm_excess, 5),
+            "trim_excess": round(trim_excess, 5),
+            "yaw_excess": round(yaw_excess, 5),
+            "cm_at_cruise": (round(float(cm_cr), 4) if isinstance(cm_cr, (int, float)) else None),
+            "yaw_volume_coeff": (round(float(yaw_vol), 5) if isinstance(yaw_vol, (int, float)) else None),
             "sm_achievable": (round(sm_achievable, 4)
                               if sm_achievable is not None else None),
             "sm_polar_raw": (round(float(device), 4) if device is not None else None),
             "sm_deviation": (round(deviation, 4) if deviation is not None else None),
         }
+        result["penalties"] = dict(result["constraints"])
         return result
 
     def _achievable_static_margin(self, result: dict[str, Any]) -> float | None:
@@ -565,9 +804,25 @@ class GAOptimizer:
         x_np = xcg_initial + sm_raw * cref
         x_wing_le = _num(result.get("x_wing_le_m"), xcg_initial)
         root_chord = _num(result.get("root_chord_m"), cref)
-        fuselage_length = _num(result.get("fuselage_length_m"), 99.0)
-        low = max(x_wing_le + 0.05 * root_chord, 0.02 * fuselage_length)
-        high = min(x_wing_le + 0.60 * root_chord, 0.95 * fuselage_length)
+        span_m = _num(result.get("span_m"), 0.0)
+        sweep_deg = _num(result.get("sweep_deg"), float(getattr(self.spec, "sweep_deg", 0.0) or 0.0))
+        sweep_shift = 0.22 * span_m * math.tan(math.radians(max(sweep_deg, 0.0)))
+        cfg = str(getattr(self.spec, "configuration", "conventional") or "conventional")
+        default_fl = 0.0 if cfg == "flying_wing" else 99.0
+        fuselage_length = _num(result.get("fuselage_length_m"), default_fl)
+        if cfg == "flying_wing" and fuselage_length <= 0.05:
+            low = x_wing_le + 0.05 * root_chord
+            high = x_wing_le + 0.95 * root_chord + sweep_shift
+        elif cfg == "canard":
+            low = max(0.06 * fuselage_length, x_wing_le - 0.75 * fuselage_length)
+            high = min(x_wing_le + 0.55 * root_chord + sweep_shift, 0.95 * fuselage_length)
+        elif cfg == "tandem":
+            low = max(x_wing_le + 0.02 * root_chord, 0.04 * fuselage_length)
+            high = min(x_wing_le + 0.72 * fuselage_length, 0.95 * fuselage_length)
+        else:
+            chord_fraction = 0.95 if cfg == "flying_wing" else 0.65
+            low = max(x_wing_le + 0.05 * root_chord, 0.02 * fuselage_length)
+            high = min(x_wing_le + chord_fraction * root_chord + sweep_shift, 0.95 * fuselage_length)
         target = float(self.spec.static_margin)
         xcg_design = _clamp(x_np - target * cref, low, max(low, high))
         result["x_np_m"] = round(x_np, 4)
@@ -576,16 +831,23 @@ class GAOptimizer:
 
     def _evaluate_real(self, genome: dict[str, float], index: int) -> dict[str, Any]:
         started = time.time()
+        model_path: Path | None = None
         try:
+            from .aero_corrections import estimate_component_cd0
+            from .designer import _evaluate_trim
+
             optimization = genome_to_optimization(genome)
             geometry = size_aircraft(self.spec, optimization)
             wing = geometry.get("wing") or {}
             sizing = geometry.get("sizing") or {}
+            cfg = str(getattr(self.spec, "configuration", "conventional") or "conventional")
             area = float(sizing.get("area_m2") or 0.0)
+            eff_area = float(sizing.get("effective_lifting_area_m2") or area)
+            sref_area = eff_area if cfg == "tandem" else area
             span = float(wing.get("span_m") or 0.0)
             mac = float(sizing.get("mac_m") or wing.get("root_chord_m") or 0.0)
             ref = {
-                "sref_m2": area,
+                "sref_m2": sref_area,
                 "cref_m": mac,
                 "bref_m": span,
                 "xcg_m": float(sizing.get("xcg_initial_m") or 0.0),
@@ -596,30 +858,81 @@ class GAOptimizer:
                 "density_kgm3": float(self.operating_conditions["density_kgm3"]),
                 "sound_speed_ms": float(self.operating_conditions["sound_speed_ms"]),
                 "mach": float(self.operating_conditions["mach"]),
+                "viscosity_pas": float(standard_atmosphere(float(self.operating_conditions["altitude_m"]))["viscosity_pas"]),
             }
+            weight = self.spec.mtow_kg * GRAVITY
+            velocity = float(self.operating_conditions["speed_cruise_ms"])
+            rho = float(self.operating_conditions["density_kgm3"])
+            cl_cruise = weight / max(0.5 * rho * velocity ** 2 * sref_area, 1e-9)
+            aoa_list = self._aoa_list(cl_cruise)
             model_path = self.eval_dir / f"eval_{index:03d}.vsp3"
             self.bridge.build_geometry(geometry)
             self.bridge.save_vsp3(model_path)
             analysis = self.bridge.run_vspaero(
                 model_path, self.eval_dir, ref, flow,
-                aoa_list=self._aoa_list(), betas=[0.0], stability=False,
+                aoa_list=aoa_list, betas=[0.0], stability=False,
                 wake_iters=self.ga.wake_iters, n_cpu=self.ga.n_cpu)
             rows = [row for row in (analysis.get("polar") or {}).get("rows", [])
                     if abs(_num(row.get("Beta"), 0.0)) <= 1e-6]
             fitted = _fit_polar_rows(rows)
             if not fitted.get("ok"):
                 raise VSPError(str(fitted.get("error") or "极曲线拟合失败"))
-            weight = self.spec.mtow_kg * GRAVITY
-            velocity = float(self.operating_conditions["speed_cruise_ms"])
-            rho = float(self.operating_conditions["density_kgm3"])
-            cl_cruise = weight / max(0.5 * rho * velocity ** 2 * area, 1e-9)
-            cd_cruise = float(fitted["cd_at"](cl_cruise))
-            cd_cruise = max(cd_cruise, 1e-4)
+            cd_cruise_raw = float(fitted["cd_at"](cl_cruise))
+            if not math.isfinite(cd_cruise_raw) or cd_cruise_raw < 0.002:
+                raise VSPError(f"巡航阻力系数异常 (CD={cd_cruise_raw:.5f})，丢弃非物理极曲线拟合")
+            # 融合全机部件寄生阻力 CD0，防止 GA 靠放大机翼面积压低无粘诱导阻力“刷出”虚假高 L/D；
+            # 串列翼按参考翼展与总升力面积计算 AR_ref = b_ref^2 / S_ref。
+            cd0_info = estimate_component_cd0(geometry, flow)
+            cd0_extra = float(cd0_info.get("cd0_fuselage_and_misc") or 0.0)
+            cd0_total = float(cd0_info.get("cd0_total") or 0.0)
+            ar_ref = (span ** 2) / max(sref_area, 1e-6) if cfg == "tandem" else float(sizing.get("aspect_ratio") or 8.0)
+            ar_cur = max(ar_ref, 3.0)
+            cd_i_floor = (cl_cruise ** 2) / (math.pi * ar_cur * 0.98)
+            cd_cruise = max(cd_cruise_raw + cd0_extra, cd0_total + cd_i_floor)
             cruise_ld = cl_cruise / cd_cruise
+            # 按个体后掠/梢根比/展弦比重新计算 clmax_effective
+            from .aero_corrections import estimate_airfoil_2d_aero, estimate_wing_clmax_3d
+            af_name = str(wing.get("airfoil") or self.spec.airfoil_root or "NACA4412")
+            re_est = rho * velocity * max(mac, 0.05) / max(flow["viscosity_pas"], 1e-12)
+            af_2d = estimate_airfoil_2d_aero(af_name, reynolds=re_est, mach=flow["mach"])
+            clmax_eff_cur = estimate_wing_clmax_3d(
+                af_2d["cl_max_2d"],
+                aspect_ratio=float(sizing.get("aspect_ratio") or 8.0),
+                sweep_deg=float(optimization.get("sweep_deg", self.spec.sweep_deg)),
+                taper_ratio=float(optimization.get("taper_ratio", self.spec.taper_ratio)),
+                is_flying_wing=(cfg == "flying_wing"),
+            )
             summary = summarize_polar({"rows": rows})
             sm = summary.get("sm_polar")
             if sm is not None and (math.isnan(float(sm)) or math.isinf(float(sm))):
                 sm = None
+            yaw_vol: float | None = None
+            if cfg == "flying_wing":
+                total_fw_yaw = 0.0
+                if geometry.get("winglet"):
+                    total_fw_yaw += float(sizing.get("winglet_volume_coeff") or 0.0)
+                if geometry.get("vtail_conventional"):
+                    vt_c = geometry["vtail_conventional"]
+                    vt_c_a = float(vt_c.get("area_m2") or 0.0)
+                    vt_c_mac = (2.0 / 3.0) * float(vt_c.get("root_chord_m") or 0.2)
+                    lv_c = max((float(vt_c.get("x_le_m") or 0.0) + 0.25 * vt_c_mac) - (float(wing.get("x_le_m") or 0.0) + 0.25 * mac), 0.1)
+                    total_fw_yaw += vt_c_a * lv_c / max(area * span, 1e-9)
+                if total_fw_yaw > 0.0:
+                    yaw_vol = total_fw_yaw
+                elif geometry.get("winglet") or geometry.get("vtail_conventional"):
+                    yaw_vol = float(sizing.get("vtail_volume_target") or 0.0)
+            elif cfg == "vtail" and isinstance(geometry.get("vtail"), dict):
+                vt = geometry["vtail"]
+                vt_a = float(vt.get("area_m2") or 0.0)
+                vt_rc = float(vt.get("root_chord_m") or 0.2)
+                vt_tc = float(vt.get("tip_chord_m") or vt_rc * 0.6)
+                vt_lam = vt_tc / max(vt_rc, 1e-6)
+                vt_mac = (2.0 / 3.0) * vt_rc * (1.0 + vt_lam + vt_lam ** 2) / max(1.0 + vt_lam, 1e-6)
+                vt_g = math.radians(abs(float(vt.get("dihedral_deg") or 40.0)))
+                lv_vt = max((float(vt.get("x_le_m") or 0.0) + 0.25 * vt_mac) - (float(wing.get("x_le_m") or 0.0) + 0.25 * mac), 0.1)
+                yaw_vol = (vt_a * (math.sin(vt_g) ** 2)) * lv_vt / max(area * span, 1e-9)
+            elif sizing.get("vtail_volume_coeff") is not None:
+                yaw_vol = float(sizing["vtail_volume_coeff"])
             result = {
                 "ok": True,
                 "index": index,
@@ -628,6 +941,7 @@ class GAOptimizer:
                 "model_path": str(model_path),
                 "polar_path": analysis.get("polar_path"),
                 "area_m2": round(area, 4),
+                "effective_lifting_area_m2": round(eff_area, 4),
                 "aspect_ratio": round(float(sizing.get("aspect_ratio") or 0.0), 3),
                 "span_m": round(span, 4),
                 "mac_m": round(mac, 4),
@@ -636,23 +950,41 @@ class GAOptimizer:
                 "root_chord_m": round(float(wing.get("root_chord_m") or mac), 4),
                 "fuselage_length_m": round(
                     float((geometry.get("fuselage") or {}).get("length_m") or 0.0), 4),
-                "taper_ratio": round(float(optimization["taper_ratio"]), 3),
-                "sweep_deg": round(float(optimization["sweep_deg"]), 2),
-                "dihedral_deg": round(float(optimization["dihedral_deg"]), 2),
-                "tail_scale": round(float(optimization["tail_scale"]), 3),
+                "taper_ratio": round(float(optimization.get("taper_ratio", self.spec.taper_ratio)), 3),
+                "sweep_deg": round(float(optimization.get("sweep_deg", self.spec.sweep_deg)), 2),
+                "dihedral_deg": round(float(optimization.get("dihedral_deg", self.spec.dihedral_deg)), 2),
+                "tail_scale": round(float(optimization.get("tail_scale", 1.0)), 3),
                 "cl_cruise": round(cl_cruise, 4),
                 "cd_cruise": round(cd_cruise, 5),
+                "cd_cruise_raw": round(cd_cruise_raw, 5),
                 "cruise_ld": round(cruise_ld, 3),
+                "cruise_ld_raw": round(cl_cruise / cd_cruise_raw, 3),
                 "clmax": round(_num(fitted.get("cl_max_polar"), 0.0), 4),
+                "clmax_effective": round(float(clmax_eff_cur), 4),
                 "alpha_at_clmax_deg": round(
                     _num(fitted.get("alpha_at_cl_max_deg"), 0.0), 2),
                 "cl_alpha_per_rad": round(
                     _num(fitted.get("cl_alpha_per_rad"), 0.0), 3),
                 "sm": (round(float(sm), 4) if sm is not None else None),
-                "aoa_list": self._aoa_list(),
+                "yaw_volume_coeff": round(yaw_vol, 5) if yaw_vol is not None else None,
+                "aoa_list": aoa_list,
                 "elapsed_s": round(time.time() - started, 2),
             }
-            self._cleanup_eval_files(model_path)
+            self._achievable_static_margin(result)
+            xcg_des = result.get("xcg_design_m")
+            if xcg_des is not None and mac > 1e-6:
+                dx_over_c = (float(xcg_des) - float(ref["xcg_m"])) / mac
+                shifted_rows = []
+                for r in rows:
+                    rr = dict(r)
+                    cl_v = rr.get("CLtot", rr.get("CL"))
+                    cm_v = rr.get("CMytot", rr.get("CMy"))
+                    if cl_v is not None and cm_v is not None:
+                        rr["CMytot"] = float(cm_v) + float(cl_v) * dx_over_c
+                    shifted_rows.append(rr)
+                tr_eval = _evaluate_trim(shifted_rows, cl_cruise, configuration=cfg)
+                if tr_eval.get("available"):
+                    result["cm_at_cruise"] = tr_eval.get("cm_at_cruise")
             return result
         except Exception as exc:
             return {
@@ -663,6 +995,9 @@ class GAOptimizer:
                 "error": f"{type(exc).__name__}: {exc}",
                 "elapsed_s": round(time.time() - started, 2),
             }
+        finally:
+            if model_path is not None:
+                self._cleanup_eval_files(model_path)
 
     def _cleanup_eval_files(self, model_path: Path) -> None:
         for suffix in _EVAL_CLEANUP_SUFFIXES:
@@ -701,7 +1036,7 @@ class GAOptimizer:
     def _random_genome(self) -> dict[str, float]:
         return {name: self._rng.uniform(self.bounds[name]["low"],
                                         self.bounds[name]["high"])
-                for name in GENE_NAMES}
+                for name in self.gene_names}
 
     def _initial_population(self) -> list[dict[str, float]]:
         population = [dict(self.baseline_genome)]
@@ -715,8 +1050,7 @@ class GAOptimizer:
         scored = [self._cache.get(self._genome_key(genome)) for genome in contenders]
         pairs = [(genome, scored_item or {}) for genome, scored_item in
                  zip(contenders, scored)]
-        pairs.sort(key=lambda item: _num(item[1].get("fitness"), -1e18),
-                   reverse=True)
+        pairs.sort(key=lambda item: self._rank_key(item[1]), reverse=True)
         return dict(pairs[0][0])
 
     def _crossover(self, parent_a: dict[str, float],
@@ -724,7 +1058,7 @@ class GAOptimizer:
         if self._rng.random() > self.ga.crossover_rate:
             return dict(parent_a)
         child: dict[str, float] = {}
-        for name in GENE_NAMES:
+        for name in self.gene_names:
             if self._rng.random() < 0.5:
                 child[name] = float(parent_a[name])
             else:
@@ -735,7 +1069,7 @@ class GAOptimizer:
 
     def _mutate(self, genome: dict[str, float]) -> dict[str, float]:
         mutated = dict(genome)
-        for name in GENE_NAMES:
+        for name in self.gene_names:
             if self._rng.random() >= self.ga.mutation_rate:
                 continue
             item = self.bounds[name]
@@ -744,30 +1078,106 @@ class GAOptimizer:
             mutated[name] = _clamp(value, item["low"], item["high"])
         return mutated
 
+    def _normalize_gene_vec(self, genome: dict[str, float]) -> list[float]:
+        vec: list[float] = []
+        for name in self.gene_names:
+            lo = float(self.bounds[name]["low"])
+            hi = float(self.bounds[name]["high"])
+            span = max(hi - lo, 1e-9)
+            vec.append((float(genome.get(name, lo)) - lo) / span)
+        return vec
+
+    def _surrogate_prescreen(self, candidates: list[dict[str, float]], keep: int) -> list[dict[str, float]]:
+        """轻量级纯 NumPy 径向基（RBF）代理模型预筛：用已有真实评估预测候选适应度，减少无效 VSPAERO 评估。"""
+        if keep <= 0 or len(candidates) <= keep:
+            return candidates[:max(keep, 0)]
+        valid = [item for item in self.evaluations if item.get("ok") and item.get("genome")]
+        if len(valid) < 8:
+            return candidates[:keep]
+        try:
+            import numpy as np
+
+            X = np.asarray([self._normalize_gene_vec(item["genome"]) for item in valid], dtype=float)
+            y = np.asarray([_num(item.get("fitness"), 0.0) for item in valid], dtype=float)
+            # 多二次 RBF 核 φ(r) = sqrt(r^2 + eps^2) + 正则化，零外部依赖
+            diff = X[:, None, :] - X[None, :, :]
+            dist2 = np.sum(diff * diff, axis=2)
+            eps2 = 0.25
+            Phi = np.sqrt(dist2 + eps2) + 1e-3 * np.eye(len(valid))
+            weights = np.linalg.solve(Phi, y)
+
+            Xc = np.asarray([self._normalize_gene_vec(g) for g in candidates], dtype=float)
+            diff_c = Xc[:, None, :] - X[None, :, :]
+            Phi_c = np.sqrt(np.sum(diff_c * diff_c, axis=2) + eps2)
+            preds = Phi_c @ weights
+            order = np.argsort(-preds)
+            return [candidates[int(i)] for i in order[:keep]]
+        except Exception:
+            return candidates[:keep]
+
+    def _compute_pareto_front(self, evaluations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """提取二维非支配帕累托前沿：巡航升阻比 cruise_ld 最大化 vs 机翼面积/翼展紧凑化。"""
+        pool = [e for e in evaluations if e.get("ok") and e.get("feasible")]
+        if not pool:
+            pool = [e for e in evaluations if e.get("ok")]
+        front: list[dict[str, Any]] = []
+        for a in pool:
+            ld_a = _num(a.get("cruise_ld"), 0.0)
+            area_a = _num(a.get("effective_lifting_area_m2"), _num(a.get("area_m2"), 1e9))
+            dominated = False
+            for b in pool:
+                if b is a:
+                    continue
+                ld_b = _num(b.get("cruise_ld"), 0.0)
+                area_b = _num(b.get("effective_lifting_area_m2"), _num(b.get("area_m2"), 1e9))
+                if ld_b >= ld_a - 1e-6 and area_b <= area_a + 1e-6 and (ld_b > ld_a + 1e-6 or area_b < area_a - 1e-6):
+                    dominated = True
+                    break
+            if not dominated:
+                front.append({
+                    "index": a.get("index"),
+                    "cruise_ld": a.get("cruise_ld"),
+                    "area_m2": a.get("effective_lifting_area_m2") or a.get("area_m2"),
+                    "span_m": a.get("span_m"),
+                    "aspect_ratio": a.get("aspect_ratio"),
+                    "feasible": bool(a.get("feasible")),
+                    "genome": dict(a.get("genome") or {}),
+                })
+        front.sort(key=lambda item: _num(item.get("cruise_ld"), 0.0), reverse=True)
+        return front[:10]
+
     def _next_generation(self, population: list[dict[str, float]]
                          ) -> list[dict[str, float]]:
-        ranked: list[tuple[float, dict[str, float]]] = []
+        ranked: list[tuple[tuple[int, float, float], dict[str, float]]] = []
         for genome in population:
             scored = self._cache.get(self._genome_key(genome))
             if scored is None:
                 continue
-            ranked.append((_num(scored.get("fitness"), -1e18), genome))
+            ranked.append((self._rank_key(scored), genome))
         ranked.sort(key=lambda item: item[0], reverse=True)
         elites = [dict(genome) for _, genome in ranked[:self.ga.elite_count]]
         next_population = [dict(genome) for genome in elites]
-        while len(next_population) < self.ga.population:
-            slots_left = self.ga.population - len(next_population)
-            # 随机移民：保持种群多样性，避免过早收敛到基线附近
-            if (slots_left <= 1
-                    and self._rng.random() < self.ga.immigrant_fraction):
-                next_population.append(self._random_genome())
-                continue
+        need = self.ga.population - len(next_population)
+        if need <= 0:
+            return next_population[:self.ga.population]
+        # 随机移民名额（保留探索性）
+        add_immigrant = need >= 2 and self._rng.random() < self.ga.immigrant_fraction
+        offspring_slots = need - (1 if add_immigrant else 0)
+        pool_size = offspring_slots * 3 if len(self.evaluations) >= 8 else offspring_slots
+        candidate_pool: list[dict[str, float]] = []
+        for _ in range(max(pool_size, offspring_slots)):
             parent_a = self._tournament(population)
             parent_b = self._tournament(population)
             child = self._crossover(parent_a, parent_b)
             child = self._mutate(child)
-            next_population.append(child)
-        return next_population
+            candidate_pool.append(child)
+        selected = self._surrogate_prescreen(candidate_pool, offspring_slots)
+        next_population.extend(selected)
+        if add_immigrant:
+            next_population.append(self._random_genome())
+        while len(next_population) < self.ga.population:
+            next_population.append(self._random_genome())
+        return next_population[:self.ga.population]
 
     # ------------------------------------------------------------------ 主循环
     def optimize(self) -> dict[str, Any]:
@@ -784,7 +1194,7 @@ class GAOptimizer:
             f"Ma={self.operating_conditions['mach']:.3f}")
         bounds_text = ", ".join(
             f"{name}:[{self.bounds[name]['low']:.3g},{self.bounds[name]['high']:.3g}]"
-            for name in GENE_NAMES)
+            for name in self.gene_names)
         self.logger.status(f"GA 变量边界: {bounds_text}")
         baseline_eval = self._evaluate_and_record(dict(self.baseline_genome))
         population = self._initial_population()
@@ -796,31 +1206,34 @@ class GAOptimizer:
                      if self._genome_key(genome) in self._cache]
             valid = [item for item in valid if item.get("ok")]
             if valid:
-                best = max(valid, key=lambda item: _num(item.get("fitness"), -1e18))
+                best = max(valid, key=self._rank_key)
                 average = sum(_num(item.get("cruise_ld"), 0.0)
                               for item in valid) / len(valid)
                 worst = min(_num(item.get("cruise_ld"), 0.0) for item in valid)
                 best_ld = _num(best.get("cruise_ld"), 0.0)
+                feasible_count = sum(1 for item in valid if item.get("feasible"))
                 self.history.append({
                     "gen": generation,
                     "best_fitness": round(_num(best.get("fitness"), 0.0), 4),
                     "best_ld": round(best_ld, 3),
                     "avg_ld": round(average, 3),
                     "worst_ld": round(worst, 3),
+                    "feasible_count": feasible_count,
                     "evaluations": len(self.evaluations),
                     "elapsed_s": round(time.time() - self._started, 1),
                     "best_genome": dict(best.get("genome") or {}),
                 })
                 self.logger.log(
                     "ga", f"gen={generation} best={best_ld:.2f} avg={average:.2f} "
-                          f"worst={worst:.2f} evals={len(self.evaluations)} "
+                          f"worst={worst:.2f} feasible={feasible_count}/{len(valid)} "
+                          f"evals={len(self.evaluations)} "
                           f"elapsed={time.time() - self._started:.1f}s "
                           f"best_gene={best.get('genome')}")
             else:
                 self.logger.warn(f"[ga] gen={generation} 没有有效评估结果")
                 self.history.append({"gen": generation, "best_fitness": None,
                                      "best_ld": None, "avg_ld": None,
-                                     "worst_ld": None,
+                                     "worst_ld": None, "feasible_count": 0,
                                      "evaluations": len(self.evaluations),
                                      "elapsed_s": round(time.time() - self._started, 1)})
             self.logger.log(
@@ -835,8 +1248,16 @@ class GAOptimizer:
         valid_evaluations = [item for item in self.evaluations if item.get("ok")]
         if not valid_evaluations:
             raise VSPError("GA 没有产生有效评估结果（请检查 OpenVSP/VSPAERO 环境）")
-        best_eval = max(valid_evaluations,
-                        key=lambda item: _num(item.get("fitness"), -1e18))
+        best_eval = max(valid_evaluations, key=self._rank_key)
+        best_model = best_eval.get("model_path")
+        for ev in self.evaluations:
+            mp = ev.get("model_path")
+            if mp and mp != best_model and str(Path(mp).name).startswith("eval_"):
+                try:
+                    Path(mp).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        pareto_front = self._compute_pareto_front(valid_evaluations)
         baseline = self._summary(baseline_eval)
         best = self._summary(best_eval)
         result = {
@@ -845,15 +1266,17 @@ class GAOptimizer:
             "objective_label": OBJECTIVE_LABELS.get(self.ga.objective),
             "baseline": baseline,
             "best": best,
+            "pareto_front": pareto_front,
             "history": self.history,
             "evaluations": [self._compact_evaluation(item)
                             for item in self.evaluations],
             "evaluation_count": len(self.evaluations),
+            "evaluations_completed": len(self.evaluations),
             "generations_run": len(self.history),
             "operating_conditions": dict(self.operating_conditions),
             "bounds": {name: {key: round(float(value), 4)
                               for key, value in self.bounds[name].items()}
-                       for name in GENE_NAMES},
+                       for name in self.gene_names},
             "ga_config": self.ga.to_dict(),
             "seed_model": self.seed_model,
             "case_model": self.case_model,
@@ -863,16 +1286,23 @@ class GAOptimizer:
             "baseline_source": self.baseline_source,
             "elapsed_s": round(time.time() - started, 1),
         }
-        improvement = 0.0
+        ld_improvement = 0.0
         if baseline.get("cruise_ld"):
-            improvement = ((_num(best.get("cruise_ld"), 0.0)
-                            - _num(baseline.get("cruise_ld"), 0.0))
-                           / abs(_num(baseline.get("cruise_ld"), 1.0)))
-        result["improvement_ratio"] = round(improvement, 4)
+            ld_improvement = ((_num(best.get("cruise_ld"), 0.0)
+                               - _num(baseline.get("cruise_ld"), 0.0))
+                              / max(abs(_num(baseline.get("cruise_ld"), 1.0)), 1e-9))
+        base_obj = _num(baseline.get("objective_value"), 0.0)
+        best_obj = _num(best.get("objective_value"), 0.0)
+        if abs(base_obj) > 1e-9:
+            obj_improvement = (best_obj - base_obj) / abs(base_obj)
+        else:
+            obj_improvement = ld_improvement
+        result["improvement_ratio"] = round(obj_improvement, 4)
+        result["cruise_ld_improvement_ratio"] = round(ld_improvement, 4)
         self.logger.status(
             f"GA 收敛: 基线 L/D={baseline.get('cruise_ld')} → "
             f"最优 L/D={best.get('cruise_ld')} "
-            f"({improvement * 100:+.1f}%)，评估 {len(self.evaluations)} 次，"
+            f"({obj_improvement * 100:+.1f}%)，评估 {len(self.evaluations)} 次，"
             f"耗时 {result['elapsed_s']}s")
         return result
 
@@ -900,29 +1330,50 @@ class GAOptimizer:
             "x_np_m": evaluation.get("x_np_m"),
             "xcg_design_m": evaluation.get("xcg_design_m"),
             "fitness": evaluation.get("fitness"),
+            "objective_value": evaluation.get("objective_value"),
             "penalty": evaluation.get("penalty"),
+            "penalties": dict(evaluation.get("constraints") or {}),
+            "cm_at_cruise": evaluation.get("cm_at_cruise"),
+            "yaw_volume_coeff": evaluation.get("yaw_volume_coeff"),
+            "feasible": evaluation.get("feasible"),
+            "total_violation": evaluation.get("total_violation"),
             "model_path": evaluation.get("model_path"),
             "elapsed_s": evaluation.get("elapsed_s"),
         }
         return summary
 
     def _compact_evaluation(self, evaluation: dict[str, Any]) -> dict[str, Any]:
-        keys = ("index", "ok", "error", "genome", "area_m2", "aspect_ratio",
-                "span_m", "cl_cruise", "cd_cruise", "cruise_ld", "clmax", "sm",
-                "sm_achievable", "x_np_m", "xcg_design_m",
-                "fitness", "penalty", "objective_value", "constraints",
+        keys = ("index", "ok", "error", "genome", "area_m2", "effective_lifting_area_m2",
+                "aspect_ratio", "span_m", "cl_cruise", "cd_cruise", "cruise_ld", "clmax", "sm",
+                "sm_achievable", "x_np_m", "xcg_design_m", "cm_at_cruise", "yaw_volume_coeff",
+                "fitness", "penalty", "penalties", "feasible", "total_violation",
+                "objective_value", "constraints",
                 "elapsed_s", "model_path", "polar_path")
         return {key: evaluation.get(key) for key in keys
                 if key in evaluation}
 
     # ------------------------------------------------------------------ 完整任务
     def run(self) -> dict[str, Any]:
-        """GA 完整任务：优化 → 最优基因重建 → 完整分析 → 报告。"""
+        """GA 完整任务：优化 → 最优基因同步 spec 并重建 → 完整分析 → 报告。"""
         task_started = time.time()
         self._started = task_started
         ga_result = self.optimize()
         best_genome = dict(ga_result["best"].get("genome") or self.baseline_genome)
         optimization = genome_to_optimization(best_genome)
+        # 同步最优基因回 self.spec，避免 metrics["design"] 残留旧值或误报展弦比不一致警告
+        for gkey in (
+            "wing_area_m2", "aspect_ratio", "taper_ratio", "sweep_deg",
+            "dihedral_deg", "twist_deg", "winglet_scale", "tail_dihedral_deg",
+            "canard_area_scale", "canard_incidence_deg",
+            "tandem_rear_scale", "tandem_decalage_deg",
+        ):
+            if gkey in best_genome and best_genome[gkey] is not None and hasattr(self.spec, gkey):
+                setattr(self.spec, gkey, float(best_genome[gkey]))
+        if best_genome.get("tail_scale") is not None:
+            ts = float(best_genome["tail_scale"])
+            self.spec.tail_scale_h = float(getattr(self.spec, "tail_scale_h", 1.0) or 1.0) * ts
+            self.spec.tail_scale_v = float(getattr(self.spec, "tail_scale_v", 1.0) or 1.0) * ts
+            optimization.pop("tail_scale", None)
         self.logger.plan("用 GA 最优基因重建 OpenVSP 模型并做完整气动/稳定性分析")
         designer = self.designer or Designer(self.config, self.logger)
         designer.spec = self.spec
@@ -967,6 +1418,7 @@ class GAOptimizer:
             "objective_label": ga_result.get("objective_label"),
             "operating_conditions": ga_result["operating_conditions"],
             "ga_config": ga_result["ga_config"],
+            "pareto_front": ga_result.get("pareto_front", []),
         }
         metrics["optimization"] = {
             "ok": True,
@@ -980,6 +1432,7 @@ class GAOptimizer:
         }
         metrics["ga"] = ga_meta
         report_path = ""
+        report_error: str | None = None
         try:
             from .report import generate_report
 
@@ -995,7 +1448,8 @@ class GAOptimizer:
             )
             self.logger.status(f"GA 优化报告已生成: {report_path}")
         except Exception as exc:
-            self.logger.error(f"GA 报告生成失败: {exc}")
+            report_error = f"GA 报告生成失败: {exc}"
+            self.logger.error(report_error)
         model_path = str(Path(designer.model_path).resolve()) \
             if designer.model_path else ""
         elapsed = round(time.time() - task_started, 1)
@@ -1003,13 +1457,15 @@ class GAOptimizer:
             f"GA 任务完成: 最优模型 {model_path}，耗时 {elapsed}s，"
             f"基线 L/D={baseline.get('cruise_ld')} → 最优 L/D={best.get('cruise_ld')}")
         return {
-            "ok": bool(model_path or report_path),
+            "ok": bool(model_path and report_path),
+            "error": report_error,
             "task": "ga",
             "mode": "offline",
             "model_path": model_path,
             "report_path": report_path,
             "baseline": baseline,
             "best": best,
+            "pareto_front": ga_result.get("pareto_front", []),
             "history": ga_result["history"],
             "evaluations": ga_result["evaluations"],
             "evaluation_count": ga_result["evaluation_count"],

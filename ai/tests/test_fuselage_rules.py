@@ -99,3 +99,33 @@ def test_trim_can_be_disabled():
     geometry = size_aircraft(spec)
     assert not geometry["wing"].get("trimmed_to_fuselage")
     assert "exposed_wing_area_m2" not in geometry["sizing"]
+
+
+def test_flying_wing_central_body_is_compact():
+    spec = DesignSpec(
+        mtow_kg=18, altitude_m=1000, speed_cruise_ms=26, speed_min_ms=18,
+        speed_max_ms=40, payload_kg=4, wing_area_m2=1.856, aspect_ratio=5.517,
+        taper_ratio=0.52, sweep_deg=24.0, configuration="flying_wing",
+        fuselage_style="circular_profile",
+    )
+    geometry = size_aircraft(spec)
+    fus = geometry["fuselage"]
+    wing = geometry["wing"]
+    root_c = float(wing["root_chord_m"])
+    assert fus is not None
+    # 飞翼中央体应紧凑包覆根弦（1.10~1.30 倍根弦），不能出现 0.52*span 式的长尾梁
+    assert 1.10 * root_c <= fus["length_m"] <= 1.32 * root_c
+    assert fus["length_m"] < 0.35 * wing["span_m"]
+    assert 0.02 <= wing["x_le_m"] < 0.25 * root_c
+    assert wing["x_le_m"] + root_c <= fus["length_m"] + 1e-4
+
+    # 显式短机身也应居中贴合根弦、不把后缘挤出机身尾部
+    spec_short = DesignSpec(
+        mtow_kg=18, altitude_m=1000, speed_cruise_ms=26, speed_min_ms=18,
+        speed_max_ms=40, payload_kg=4, wing_area_m2=1.856, aspect_ratio=5.517,
+        taper_ratio=0.52, sweep_deg=24.0, configuration="flying_wing",
+        fuselage_style="circular_profile", fuselage_length_m=0.90,
+    )
+    g_short = size_aircraft(spec_short)
+    assert abs(g_short["fuselage"]["length_m"] - 0.90) < 1e-4
+    assert g_short["wing"]["x_le_m"] + float(g_short["wing"]["root_chord_m"]) <= 0.90 + 1e-4

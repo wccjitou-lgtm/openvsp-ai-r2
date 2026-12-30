@@ -1,0 +1,33 @@
+{
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com",
+  "api_key": "",
+  "api_key_env": "OPENVSP_AI_API_KEY",
+  "model": "deepseek-flash",
+  "mode": "auto",
+  "max_iterations": 8,
+  "temperature": 0.3,
+  "output_dir": "outputs/llm_demo",
+  "template": "templates/design_report_template.docx",
+  "title": "200 kg 级 V 尾无人机气动设计报告",
+  "prompt": "设计一架 200kg 级无人机，使用 EJ115 涡喷动力，巡航高度 5000 m，飞行速度 30-110 m/s，采用 V 尾布局，V 尾上反角 45 度，翼型 NACA 4415，纵向静稳定裕度 10%。",
+  "attachments": [
+    "attachments_demo/任务约束.pdf",
+    "attachments_demo/飞行剖面.md"
+  ],
+  "design": {
+    "aoa_start": -4.0,
+    "aoa_end": 12.0,
+    "aoa_npts": 9,
+    "wake_iters": 3,
+    "n_cpu": 4,
+    "stability": true,
+    "beta_list": [0.0],
+    "rebuild_on_optimize": false
+  },
+  "vsp": {
+    "openvsp_root": "D:\\Zcoding\\OpenVSP-3.51.3-win64",
+    "timeout_s": 300,
+    "export_formats": ["vsp3", "stl", "csv"]
+  }
+}

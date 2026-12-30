@@ -42,14 +42,15 @@ def test_modify_parameter_persists_sweep(tmp_path: Path):
     designer.parse_requirements()
     designer.build_aircraft()
     designer.run_analysis()
-    assert designer.geometry["wing"]["sweep_deg"] == 0.0
-
-    result = designer.modify_parameter("wing", "sweep_deg", 15.0)
-    assert result["ok"] is True
+    # MissionSpec v3 精准解析“机翼后掠角 10~20 度”为区间中值 15.0°
     assert designer.geometry["wing"]["sweep_deg"] == 15.0
+
+    result = designer.modify_parameter("wing", "sweep_deg", 22.0)
+    assert result["ok"] is True
+    assert designer.geometry["wing"]["sweep_deg"] == 22.0
     params = designer.bridge.read_model_parameters(designer.model_path)
     assert params["ok"] is True
-    assert abs(float(params["wing"]["sweep_deg"]) - 15.0) < 1e-6
+    assert abs(float(params["wing"]["sweep_deg"]) - 22.0) < 1e-6
 
 
 @pytest.mark.slow

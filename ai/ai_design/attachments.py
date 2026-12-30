@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -37,10 +38,17 @@ from typing import Any, Iterable
 MAX_FILE_CHARS = 60000
 MAX_TOTAL_CHARS = 240000
 MAX_FILE_BYTES = 25 * 1024 * 1024
-MAX_FILES = 12
+MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+MAX_ZIP_ENTRIES = 1000
+MAX_ZIP_ENTRY_RATIO = 200.0
+MAX_FILES = 20
+_TRUNCATION_MARKER = "\n\n……[内容超出单文件上限，已截断]……"
+_JSON_PRETTY_MAX_BYTES = 1 * 1024 * 1024
+_MAX_PDF_PAGES = 200
+_MAX_XLS_ROWS = 5000
 
 TEXT_SUFFIXES = {".txt", ".md", ".markdown", ".csv", ".json", ".log",
-                 ".yaml", ".yml", ".ini"}
+                 ".yaml", ".yml", ".ini", ".dat", ".af"}
 DOCX_SUFFIXES = {".docx"}
 PDF_SUFFIXES = {".pdf"}
 EXCEL_SUFFIXES = {".xlsx", ".xls"}
@@ -49,9 +57,8 @@ LEGACY_DOC_SUFFIXES = {".doc"}
 SUPPORTED_SUFFIXES = (TEXT_SUFFIXES | DOCX_SUFFIXES | PDF_SUFFIXES
                       | EXCEL_SUFFIXES | LEGACY_DOC_SUFFIXES)
 
-#: 编码探测顺序（BOM 单独优先处理，gb18030 覆盖 GBK/GB2312）
-TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "gb18030", "gbk", "big5",
-                  "utf-16", "utf-16-le", "utf-16-be", "latin-1")
+#: 编码探测顺序（BOM 与无 BOM UTF-16 单独优先处理，gb18030 覆盖 GBK/GB2312）
+TEXT_ENCODINGS = ("utf-8-sig", "gb18030", "big5", "latin-1")
 
 FORMAT_LABELS = {
     "docx": "Word 文档",
@@ -151,8 +158,65 @@ def summarize_attachments(paths: Iterable[str | os.PathLike] | None) -> int:
 # --------------------------------------------------------------------------- #
 # 各格式提取实现
 # --------------------------------------------------------------------------- #
-def _extract_docx(path: Path) -> tuple[str, str | None]:
-    """提取 .docx 段落与表格文本。"""
+def _check_zip_safety(path: Path) -> None:
+    """防御 .docx/.xlsx ZIP 炸弹：预检条目数并流式实际解压计数（不信任伪造的 file_size 头）。"""
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise RuntimeError(f"压缩文档条目过多 ({len(infos)} > {MAX_ZIP_ENTRIES})")
+            # 快速头检查（先拦明显超限）
+            declared_total = sum(max(0, info.file_size) for info in infos)
+            if declared_total > MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise RuntimeError(
+                    f"压缩文档解压体积过大 ({declared_total / 1024 / 1024:.1f} MB > "
+                    f"{MAX_ZIP_UNCOMPRESSED_BYTES / 1024 / 1024:.0f} MB)"
+                )
+            actual_total = 0
+            chunk_size = 64 * 1024
+            for info in infos:
+                if info.is_dir():
+                    continue
+                entry_actual = 0
+                with zf.open(info, "r") as member:
+                    while True:
+                        chunk = member.read(chunk_size)
+                        if not chunk:
+                            break
+                        entry_actual += len(chunk)
+                        actual_total += len(chunk)
+                        if actual_total > MAX_ZIP_UNCOMPRESSED_BYTES:
+                            raise RuntimeError(
+                                f"压缩文档实际解压体积过大 (>{MAX_ZIP_UNCOMPRESSED_BYTES / 1024 / 1024:.0f} MB)"
+                            )
+                        comp_size = max(1, int(info.compress_size or 0))
+                        if (
+                            comp_size > 64 * 1024
+                            and entry_actual > 10 * 1024 * 1024
+                            and (entry_actual / comp_size) > MAX_ZIP_ENTRY_RATIO
+                        ):
+                            raise RuntimeError(
+                                f"压缩文档条目压缩比异常 ({entry_actual / comp_size:.0f}x > {MAX_ZIP_ENTRY_RATIO:.0f}x)"
+                            )
+    except zipfile.BadZipFile as exc:
+        raise RuntimeError(f"文件不是有效的 ZIP/Office 文档: {exc}") from exc
+
+
+def _harden_xml_parsers() -> None:
+    """尽最大努力启用 defusedxml 补丁并防御 lxml 实体扩展/外网请求。"""
+    try:
+        import defusedxml  # type: ignore
+
+        if hasattr(defusedxml, "defuse_stdlib"):
+            defusedxml.defuse_stdlib()
+    except Exception:
+        pass
+
+
+def _extract_docx(path: Path, max_chars: int = MAX_FILE_CHARS) -> tuple[str, str | None]:
+    """提取 .docx 段落与表格文本（带 ZIP 炸弹预检、XML 防护与提前截断）。"""
+    _check_zip_safety(path)
+    _harden_xml_parsers()
     try:
         from docx import Document
     except ImportError as exc:  # pragma: no cover - 正常环境必有
@@ -162,32 +226,59 @@ def _extract_docx(path: Path) -> tuple[str, str | None]:
     except Exception as exc:
         raise RuntimeError(f"无法打开 .docx 文件: {exc}") from exc
     parts: list[str] = []
+    acc = 0
+    cap = max_chars + 2048 if max_chars > 0 else 0
     for paragraph in document.paragraphs:
         text = paragraph.text.strip()
         if text:
             parts.append(text)
-    for table_index, table in enumerate(document.tables, start=1):
-        rows: list[str] = []
-        for row in table.rows:
-            cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
-            if any(cells):
-                rows.append(" | ".join(cells))
-        if rows:
-            parts.append(f"[表格 {table_index}]")
-            parts.extend(rows)
+            acc += len(text) + 1
+            if cap and acc > cap:
+                break
+    if not (cap and acc > cap):
+        for table_index, table in enumerate(document.tables, start=1):
+            rows: list[str] = []
+            for row in table.rows:
+                cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
+                if any(cells):
+                    line = " | ".join(cells)
+                    rows.append(line)
+                    acc += len(line) + 1
+                    if cap and acc > cap:
+                        break
+            if rows:
+                parts.append(f"[表格 {table_index}]")
+                parts.extend(rows)
+            if cap and acc > cap:
+                break
     return "\n".join(parts), None
 
 
-def _extract_pdf(path: Path) -> tuple[str, str | None]:
-    """提取 .pdf 文本：pypdf → PyPDF2 → pdfplumber → fitz 依次回退。"""
+def _extract_pdf(path: Path, max_chars: int = MAX_FILE_CHARS) -> tuple[str, str | None]:
+    """提取 .pdf 文本：pypdf → PyPDF2 → pdfplumber → fitz 依次回退（带页数与字符上限）。"""
     errors: list[str] = []
+    cap = max_chars + 2048 if max_chars > 0 else 0
+
+    def _collect_pages(pages_iter, getter) -> str:
+        parts: list[str] = []
+        acc = 0
+        for page_index, page in enumerate(pages_iter):
+            if page_index >= _MAX_PDF_PAGES:
+                break
+            chunk = getter(page) or ""
+            if chunk:
+                parts.append(chunk)
+                acc += len(chunk) + 1
+                if cap and acc > cap:
+                    break
+        return "\n".join(parts).strip()
+
     # 1) pypdf
     try:
         from pypdf import PdfReader  # type: ignore
 
         reader = PdfReader(str(path))
-        pages = [(page.extract_text() or "") for page in reader.pages]
-        text = "\n".join(pages).strip()
+        text = _collect_pages(reader.pages, lambda p: p.extract_text())
         if text:
             return text, "pypdf"
         errors.append("pypdf: 未提取到文本")
@@ -198,7 +289,7 @@ def _extract_pdf(path: Path) -> tuple[str, str | None]:
         from PyPDF2 import PdfReader as PdfReader2  # type: ignore
 
         reader = PdfReader2(str(path))
-        text = "\n".join((page.extract_text() or "") for page in reader.pages).strip()
+        text = _collect_pages(reader.pages, lambda p: p.extract_text())
         if text:
             return text, "PyPDF2"
         errors.append("PyPDF2: 未提取到文本")
@@ -209,7 +300,7 @@ def _extract_pdf(path: Path) -> tuple[str, str | None]:
         import pdfplumber  # type: ignore
 
         with pdfplumber.open(str(path)) as pdf:
-            text = "\n".join((page.extract_text() or "") for page in pdf.pages).strip()
+            text = _collect_pages(pdf.pages, lambda p: p.extract_text())
         if text:
             return text, "pdfplumber"
         errors.append("pdfplumber: 未提取到文本")
@@ -221,7 +312,7 @@ def _extract_pdf(path: Path) -> tuple[str, str | None]:
 
         document = fitz.open(str(path))
         try:
-            text = "\n".join(page.get_text() for page in document).strip()
+            text = _collect_pages(document, lambda p: p.get_text())
         finally:
             document.close()
         if text:
@@ -234,9 +325,12 @@ def _extract_pdf(path: Path) -> tuple[str, str | None]:
         "PDF 文本提取失败（若为扫描版 PDF 需 OCR 后再上传）: " + joined)
 
 
-def _extract_xlsx(path: Path, suffix: str) -> tuple[str, str | None]:
-    """提取 Excel 工作簿文本。"""
+def _extract_xlsx(path: Path, suffix: str, max_chars: int = MAX_FILE_CHARS) -> tuple[str, str | None]:
+    """提取 Excel 工作簿文本（带 ZIP 炸弹预检、XML 防护与流式行数上限）。"""
+    cap = max_chars + 2048 if max_chars > 0 else 0
     if suffix == ".xlsx":
+        _check_zip_safety(path)
+        _harden_xml_parsers()
         try:
             from openpyxl import load_workbook
         except ImportError as exc:  # pragma: no cover
@@ -247,6 +341,7 @@ def _extract_xlsx(path: Path, suffix: str) -> tuple[str, str | None]:
         except Exception as exc:
             raise RuntimeError(f"无法打开 .xlsx 文件: {exc}") from exc
         parts: list[str] = []
+        acc = 0
         try:
             for sheet in workbook.worksheets:
                 rows: list[str] = []
@@ -254,29 +349,43 @@ def _extract_xlsx(path: Path, suffix: str) -> tuple[str, str | None]:
                     cells = ["" if value is None else str(value).strip()
                              for value in row]
                     if any(cells):
-                        rows.append(" | ".join(cells))
+                        line = " | ".join(cells)
+                        rows.append(line)
+                        acc += len(line) + 1
+                        if cap and acc > cap:
+                            break
                 if rows:
                     parts.append(f"[工作表: {sheet.title}]")
                     parts.extend(rows)
+                if cap and acc > cap:
+                    break
         finally:
             workbook.close()
         return "\n".join(parts), "openpyxl"
-    # .xls：xlrd 优先，其次 pandas+xlrd
+    # .xls：xlrd 优先，其次 pandas+xlrd（带行数与字符上限）
     try:
         import xlrd  # type: ignore
 
         workbook = xlrd.open_workbook(str(path))
         parts = []
+        acc = 0
         for sheet in workbook.sheets():
             rows = []
-            for row_index in range(sheet.nrows):
+            max_rows = min(sheet.nrows, _MAX_XLS_ROWS)
+            for row_index in range(max_rows):
                 cells = [str(sheet.cell_value(row_index, column)).strip()
                          for column in range(sheet.ncols)]
                 if any(cells):
-                    rows.append(" | ".join(cells))
+                    line = " | ".join(cells)
+                    rows.append(line)
+                    acc += len(line) + 1
+                    if cap and acc > cap:
+                        break
             if rows:
                 parts.append(f"[工作表: {sheet.name}]")
                 parts.extend(rows)
+            if cap and acc > cap:
+                break
         return "\n".join(parts), "xlrd"
     except ImportError:
         pass
@@ -285,18 +394,25 @@ def _extract_xlsx(path: Path, suffix: str) -> tuple[str, str | None]:
     try:
         import pandas as pd  # type: ignore
 
-        sheets = pd.read_excel(str(path), sheet_name=None, header=None)
+        sheets = pd.read_excel(str(path), sheet_name=None, header=None, nrows=_MAX_XLS_ROWS)
         parts = []
+        acc = 0
         for name, frame in sheets.items():
             rows = []
             for _, row in frame.iterrows():
                 cells = [str(value).strip() for value in row.tolist()
                          if str(value) not in ("nan", "NaT", "None")]
                 if cells:
-                    rows.append(" | ".join(cells))
+                    line = " | ".join(cells)
+                    rows.append(line)
+                    acc += len(line) + 1
+                    if cap and acc > cap:
+                        break
             if rows:
                 parts.append(f"[工作表: {name}]")
                 parts.extend(rows)
+            if cap and acc > cap:
+                break
         return "\n".join(parts), "pandas"
     except ImportError as exc:
         raise RuntimeError(
@@ -308,11 +424,27 @@ def _extract_xlsx(path: Path, suffix: str) -> tuple[str, str | None]:
 
 
 def _decode_text_bytes(data: bytes) -> tuple[str, str]:
-    """按 BOM 与常见编码探测解码文本。"""
+    """按 BOM、UTF-16 空字节特征与常见编码探测解码文本。"""
     if data.startswith(b"\xef\xbb\xbf"):
         return data.decode("utf-8-sig"), "utf-8-sig"
     if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
         return data.decode("utf-16"), "utf-16"
+    # 检测无 BOM UTF-16（偶数/奇数位大量 \x00 字节）
+    sample = data[:4096]
+    if len(sample) >= 4:
+        even_nulls = sample[0::2].count(0)
+        odd_nulls = sample[1::2].count(0)
+        half = len(sample) / 2.0
+        if odd_nulls / half > 0.30 and even_nulls / half < 0.05:
+            try:
+                return data.decode("utf-16-le"), "utf-16-le"
+            except UnicodeDecodeError:
+                pass
+        elif even_nulls / half > 0.30 and odd_nulls / half < 0.05:
+            try:
+                return data.decode("utf-16-be"), "utf-16-be"
+            except UnicodeDecodeError:
+                pass
     for encoding in TEXT_ENCODINGS:
         try:
             return data.decode(encoding), encoding
@@ -325,15 +457,20 @@ def _extract_text_file(path: Path) -> tuple[str, str | None]:
     data = path.read_bytes()
     if not data:
         return "", None
-    # JSON 做一次美化（失败则按原文处理）
+    # 小型 JSON 做一次美化（>1 MB 跳过避免内存/字符膨胀）
     text, encoding = _decode_text_bytes(data)
-    if path.suffix.lower() == ".json":
+    if path.suffix.lower() == ".json" and len(data) <= _JSON_PRETTY_MAX_BYTES:
         try:
             parsed = json.loads(text)
             text = json.dumps(parsed, ensure_ascii=False, indent=2)
         except (json.JSONDecodeError, TypeError):
             pass
     return text, encoding
+
+
+def _is_unc_path_str(raw: str) -> bool:
+    norm = (raw or "").strip().replace("/", "\\")
+    return norm.startswith("\\\\")
 
 
 # --------------------------------------------------------------------------- #
@@ -347,26 +484,33 @@ def extract_document_text(path: str | os.PathLike, max_chars: int = MAX_FILE_CHA
     result = AttachmentText(path=raw_path, name=file_path.name,
                             kind=_kind_for_suffix(file_path.suffix))
     try:
+        if _is_unc_path_str(raw_path):
+            result.error = "安全限制：拒绝读取 UNC 网络共享路径"
+            return result
         if not file_path.is_file():
             result.error = f"文件不存在: {raw_path}"
             return result
-        size = file_path.stat().st_size
+        resolved_path = file_path.resolve()
+        if _is_unc_path_str(str(resolved_path)):
+            result.error = "安全限制：拒绝读取指向 UNC 网络共享的链接"
+            return result
+        size = resolved_path.stat().st_size
         if size > max_bytes:
             result.error = (f"文件过大（{size / 1024 / 1024:.1f} MB > "
                             f"{max_bytes / 1024 / 1024:.0f} MB 上限）")
             return result
-        suffix = file_path.suffix.lower()
+        suffix = resolved_path.suffix.lower()
         if suffix in LEGACY_DOC_SUFFIXES:
             result.error = "旧版 .doc 不支持，请在 Word 中另存为 .docx 后重新上传"
             return result
         if suffix in DOCX_SUFFIXES:
-            text, note = _extract_docx(file_path)
+            text, note = _extract_docx(resolved_path, max_chars=max_chars)
         elif suffix in PDF_SUFFIXES:
-            text, note = _extract_pdf(file_path)
+            text, note = _extract_pdf(resolved_path, max_chars=max_chars)
         elif suffix in EXCEL_SUFFIXES:
-            text, note = _extract_xlsx(file_path, suffix)
+            text, note = _extract_xlsx(resolved_path, suffix, max_chars=max_chars)
         elif suffix in TEXT_SUFFIXES:
-            text, note = _extract_text_file(file_path)
+            text, note = _extract_text_file(resolved_path)
         else:
             result.error = (f"不支持的文档类型: {suffix or '<无扩展名>'}；"
                             f"支持 {', '.join(sorted(SUPPORTED_SUFFIXES))}")
@@ -379,7 +523,8 @@ def extract_document_text(path: str | os.PathLike, max_chars: int = MAX_FILE_CHA
             return result
         result.original_chars = len(text)
         if max_chars > 0 and len(text) > max_chars:
-            text = text[:max_chars] + "\n\n……[内容超出单文件上限，已截断]……"
+            keep = max(0, max_chars - len(_TRUNCATION_MARKER))
+            text = (text[:keep] + _TRUNCATION_MARKER)[:max_chars] if keep > 0 else text[:max_chars]
             result.truncated = True
         result.text = text
         result.chars = len(text)
@@ -439,9 +584,12 @@ def extract_attachments(paths: Iterable[str | os.PathLike] | None = None,
             max_chars=min(max_file_chars if max_file_chars > 0 else remaining,
                           remaining),
             max_bytes=max_bytes)
-        # 截断到剩余预算
+        # 截断到剩余预算（预留截断标记长度）
         if document.ok and document.chars > remaining:
-            document.text = document.text[:remaining]
+            if remaining > len(_TRUNCATION_MARKER):
+                document.text = document.text[: remaining - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
+            else:
+                document.text = document.text[:remaining]
             document.chars = len(document.text)
             document.truncated = True
         remaining -= document.chars

@@ -86,10 +86,16 @@ def test_custom_api_key_env_field(tmp_path, monkeypatch):
 
 
 def test_env_ref_api_key(tmp_path, monkeypatch):
-    monkeypatch.setenv("MY_KEY_REF", "sk-ref-999")
-    path = _write_config(tmp_path, api_key="${MY_KEY_REF}")
+    monkeypatch.setenv("CUSTOM_LLM_API_KEY", "sk-ref-999")
+    path = _write_config(tmp_path, api_key="${CUSTOM_LLM_API_KEY}")
     config = load_config(path)
     assert config.effective_api_key == "sk-ref-999"
+
+    # 非 LLM 白名单的敏感宿主环境变量必须被拒绝引用
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-should-never-leak")
+    bad_path = _write_config(tmp_path, api_key="${AWS_SECRET_ACCESS_KEY}")
+    with pytest.raises(ConfigError):
+        load_config(bad_path)
 
 
 def test_validation_errors(tmp_path):

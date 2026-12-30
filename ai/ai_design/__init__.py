@@ -20,10 +20,17 @@ from __future__ import annotations
 
 import importlib
 
-__version__ = "1.3.0"
+__version__ = "1.5.0"
+PRODUCT_VERSION = "V3.1"
 
-_SUBMODULES = ("config", "providers", "logging_util", "vsp_bridge", "designer",
-               "tools", "agent", "report", "attachments", "ga_optimizer")
+_SUBMODULES = (
+    "config", "providers", "logging_util", "vsp_bridge", "designer",
+    "tools", "agent", "report", "attachments", "ga_optimizer",
+    "requirements", "contracts", "criteria", "stability_guard",
+    "airfoils", "fuselage_rules", "aero_rules", "run_store",
+    "aero_corrections", "mission_sizing", "domain_router",
+    "dynamic_stability", "airfoil_studio", "propeller_studio",
+)
 
 
 def __getattr__(name: str):
@@ -32,4 +39,4 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__all__ = ["__version__", *_SUBMODULES]
+__all__ = ["__version__", "PRODUCT_VERSION", *_SUBMODULES]

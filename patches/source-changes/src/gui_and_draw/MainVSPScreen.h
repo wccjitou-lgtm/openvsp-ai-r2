@@ -175,6 +175,8 @@ protected:
 
     // ScreenMenuItem m_AboutMenuItem;
     ActionMenuItem m_AIDesignMenuItem;
+    ActionMenuItem m_AIPropellerMenuItem;
+    ActionMenuItem m_AIAirfoilMenuItem;
     ActionMenuItem m_OnlineHelpMenuItem;
     ActionMenuItem m_TestParmMapMenuItem;
     ActionMenuItem m_TestParmContainerMapMenuItem;

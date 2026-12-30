@@ -26,14 +26,20 @@ import glob
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+#: 进程级 OpenVSP 原生 API 互斥锁（OpenVSP 底层为全局单模型状态，非线程安全）。
+VSP_API_LOCK = threading.RLock()
 
 # --------------------------------------------------------------------------- #
 # 单位换算常量
@@ -57,18 +63,125 @@ class VSPError(RuntimeError):
     """OpenVSP / VSPAERO 相关错误。"""
 
 
+def _win_short_path(path: Path) -> str | None:
+    """Windows 下尝试获取 8.3 纯 ASCII 短路径，不可用时返回 None。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+        if 0 < n < len(buf) and buf.value.isascii():
+            return buf.value
+    except Exception:
+        pass
+    return None
+
+
+def _is_ascii_path(path: str | Path) -> bool:
+    try:
+        return str(path).isascii()
+    except Exception:
+        return False
+
+
+def _needs_cli_staging(path: str | Path) -> bool:
+    text = str(path)
+    return (not _is_ascii_path(text)) or (" " in text)
+
+
+def _is_unc_path(path: str | Path) -> bool:
+    norm = str(path or "").strip().replace("/", "\\")
+    return norm.startswith("\\\\")
+
+
+def _cleanup_stale_temp_dirs(root: Path, max_age_s: float = 24 * 3600.0) -> None:
+    """尽力清理本模块临时根目录下超过 24h 的旧子目录（忽略占用/权限错误）。"""
+    try:
+        if not root.is_dir():
+            return
+        now = time.time()
+        for entry in root.iterdir():
+            if not entry.is_dir():
+                continue
+            try:
+                if (now - entry.stat().st_mtime) > max_age_s:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def _restrict_dir_permissions(directory: Path) -> None:
+    """尽量将临时工作目录权限收紧为当前用户可访问。"""
+    try:
+        if os.name == "nt":
+            # 仅对新建私有目录尽力设置 ACL，不因受限环境报错影响主流程
+            return
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+
+
+def ascii_temp_root(subdir: str = "openvsp_r2_tmp") -> Path:
+    """返回确保纯 ASCII 且当前用户可写的临时目录（规避中文 Windows 用户名导致 OpenVSP/VSPAERO 失败）。"""
+    raw_tmp = Path(tempfile.gettempdir())
+    candidates: list[str] = []
+    if _is_ascii_path(raw_tmp):
+        candidates.append(str(raw_tmp))
+    else:
+        short_tmp = _win_short_path(raw_tmp)
+        if short_tmp:
+            candidates.append(short_tmp)
+    for base in (
+        os.environ.get("PUBLIC") or r"C:\Users\Public",
+        os.environ.get("ProgramData") or "",
+        r"C:\Temp",
+    ):
+        if base and _is_ascii_path(base):
+            candidates.append(base)
+    for base in candidates:
+        try:
+            d = Path(base) / subdir
+            d.mkdir(parents=True, exist_ok=True)
+            _restrict_dir_permissions(d)
+            if _is_ascii_path(d):
+                probe = d / f".probe_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+                probe.write_bytes(b"ok")
+                probe.unlink(missing_ok=True)
+                _cleanup_stale_temp_dirs(d)
+                return d
+        except OSError:
+            continue
+    d = raw_tmp / subdir
+    d.mkdir(parents=True, exist_ok=True)
+    _restrict_dir_permissions(d)
+    _cleanup_stale_temp_dirs(d)
+    return d
+
+
 def standard_atmosphere(altitude_m: float) -> dict[str, float]:
-    """ISA 对流层标准大气（0~11 km）。"""
-    h = max(-500.0, min(float(altitude_m), 11000.0))
-    temperature = ISA_T0 - ISA_LAPSE * h
-    pressure = ISA_P0 * (temperature / ISA_T0) ** (GRAVITY / (ISA_R * ISA_LAPSE))
+    """ISA 标准大气（0~20 km：对流层 0~11 km + 平流层等温层 11~20 km）与 Sutherland 黏度。"""
+    h = max(-500.0, min(float(altitude_m), 20000.0))
+    if h <= 11000.0:
+        temperature = ISA_T0 - ISA_LAPSE * h
+        pressure = ISA_P0 * (temperature / ISA_T0) ** (GRAVITY / (ISA_R * ISA_LAPSE))
+    else:
+        t11 = ISA_T0 - ISA_LAPSE * 11000.0  # 216.65 K
+        p11 = ISA_P0 * (t11 / ISA_T0) ** (GRAVITY / (ISA_R * ISA_LAPSE))
+        temperature = t11
+        pressure = p11 * math.exp(-GRAVITY * (h - 11000.0) / (ISA_R * t11))
     density = pressure / (ISA_R * temperature)
     sound_speed = math.sqrt(ISA_GAMMA * ISA_R * temperature)
+    # Sutherland 公式动态黏度 (Pa·s)
+    viscosity = 1.458e-6 * (temperature ** 1.5) / (temperature + 110.4)
     return {
         "temperature_k": temperature,
         "pressure_pa": pressure,
         "density_kgm3": density,
         "sound_speed_ms": sound_speed,
+        "viscosity_pas": viscosity,
     }
 
 
@@ -85,6 +198,12 @@ def _candidate_openvsp_roots() -> list[str]:
         value = os.environ.get(env_name)
         if value:
             candidates.append(value)
+    # 便携包/安装包同级目录（<APP_ROOT>/ai/ai_design/vsp_bridge.py -> <APP_ROOT>）
+    try:
+        portable_root = Path(__file__).resolve().parents[2]
+        candidates.append(str(portable_root))
+    except IndexError:
+        pass
     candidates.extend([
         r"C:\OpenVSP-3.51.3-win64",
         r"D:\OpenVSP-3.51.3-win64",
@@ -200,7 +319,7 @@ class VSPBridge:
         self.logger = logger
         self.timeout_s = float(timeout_s)
         self.components: list[Component] = []
-        self.airfoil_cache_dir = Path(tempfile.gettempdir()) / "openvsp_ai_airfoils"
+        self.airfoil_cache_dir = ascii_temp_root("openvsp_ai_airfoils")
         self.vsp3_path: str | None = None
         self._vsp: Any = None
 
@@ -222,8 +341,12 @@ class VSPBridge:
 
     @property
     def vspaero_path(self) -> str:
-        if self.vspaero_exe and Path(self.vspaero_exe).is_file():
-            return str(Path(self.vspaero_exe))
+        if self.vspaero_exe:
+            cand = Path(self.vspaero_exe).expanduser()
+            if cand.name.lower() not in ("vspaero.exe", "vspaero"):
+                raise VSPError(f"拒绝执行非 VSPAERO 可执行文件: {cand.name}")
+            if cand.is_file():
+                return str(cand.resolve())
         candidate = Path(self.root) / "vspaero.exe"
         if not candidate.is_file():
             raise VSPError(f"未找到 vspaero.exe: {candidate}")
@@ -279,32 +402,86 @@ class VSPBridge:
             from .airfoils import find_airfoil, write_selig_dat
             item = find_airfoil(name)
             compact = name.upper().replace(" ", "").replace("-", "")
-            param_naca = compact.startswith("NACA") and compact[4:].isdigit()
-            if item is not None and not param_naca:
+            # 仅 4 位 NACA 走参数化 XS_FOUR_SERIES；5/6 位 NACA 及非 NACA 均优先走真实坐标文件
+            param_naca4 = (compact.startswith("NACA") and compact[4:].isdigit()
+                           and len(compact[4:]) == 4)
+            if item is not None and not param_naca4:
                 dat_path = write_selig_dat(item["name"], self.airfoil_cache_dir)
                 vsp.ChangeXSecShape(xss, xsec_index, vsp.XS_FILE_AIRFOIL)
                 xsec = vsp.GetXSec(xss, xsec_index)
                 vsp.ReadFileAirfoil(xsec, dat_path)
                 self._log("info", f"翼型 {item['name']} 已从本地库导入 OpenVSP: {dat_path}")
                 return
+            # 进一步支持直接传入自定义 .dat/.af 文件或 1,647 款 UIUC 翼型库
+            if not param_naca4:
+                from .airfoil_studio import airfoil_core as _af_core
+                af_obj = None
+                cand_path = Path(name)
+                if _is_unc_path(name):
+                    raise VSPError(f"拒绝从 UNC 网络路径读取翼型文件: {name}")
+                if cand_path.is_file() and cand_path.suffix.lower() in (".dat", ".af"):
+                    resolved_cand = cand_path.resolve()
+                    if _is_unc_path(resolved_cand):
+                        raise VSPError(f"拒绝读取指向 UNC 网络路径的翼型链接: {name}")
+                    af_obj = _af_core.Airfoil.from_file(resolved_cand)
+                else:
+                    uiuc_key = re.sub(r"[^a-z0-9]+", "", name.lower())
+                    for key_try in (name.strip().lower(), uiuc_key):
+                        if not key_try:
+                            continue
+                        try:
+                            af_obj = _af_core.load_library_airfoil(key_try)
+                            break
+                        except Exception:
+                            continue
+                if af_obj is not None:
+                    self.airfoil_cache_dir.mkdir(parents=True, exist_ok=True)
+                    safe = re.sub(r"[^A-Za-z0-9_]+", "_", af_obj.name or "airfoil").strip("_") or "airfoil"
+                    dat_out = self.airfoil_cache_dir / f"uiuc_{safe}.dat"
+                    dat_tmp = self.airfoil_cache_dir / f".uiuc_{safe}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+                    af_obj.resample(141).save(dat_tmp)
+                    os.replace(dat_tmp, dat_out)
+                    vsp.ChangeXSecShape(xss, xsec_index, vsp.XS_FILE_AIRFOIL)
+                    xsec = vsp.GetXSec(xss, xsec_index)
+                    vsp.ReadFileAirfoil(xsec, str(dat_out))
+                    self._log("info", f"翼型 {af_obj.name} 已从 UIUC/自定义文件导入 OpenVSP: {dat_out}")
+                    return
         except Exception as exc:
             self._log("warn", f"导入本地翼型 {name!r} 失败，回退 NACA 参数化: {exc}")
+        text = str(airfoil or "NACA2412").upper().replace("NACA", "").strip()
+        digits = "".join(ch for ch in text if ch.isdigit())
+        # 5 位 NACA 优先使用 OpenVSP 原生 XS_FIVE_DIGIT
+        if len(digits) == 5 and hasattr(vsp, "XS_FIVE_DIGIT"):
+            try:
+                vsp.ChangeXSecShape(xss, xsec_index, vsp.XS_FIVE_DIGIT)
+                xsec = vsp.GetXSec(xss, xsec_index)
+                thickness = min(max(int(digits[-2:]) / 100.0, 0.04), 0.30)
+                cl_i = int(digits[0]) * 0.15
+                camber_loc = int(digits[1:3]) / 200.0
+                self._xsec_parm(xsec, "ThickChord", thickness)
+                self._xsec_parm(xsec, "IdealCl", cl_i)
+                self._xsec_parm(xsec, "CamberLoc", min(max(camber_loc, 0.05), 0.25))
+                return
+            except Exception:
+                pass
         try:
             vsp.ChangeXSecShape(xss, xsec_index, vsp.XS_FOUR_SERIES)
         except Exception:
             return
         xsec = vsp.GetXSec(xss, xsec_index)
-        text = str(airfoil or "NACA2412").upper().replace("NACA", "").strip()
         camber, camber_loc, thickness = 0.02, 0.40, 0.12
-        digits = "".join(ch for ch in text if ch.isdigit())
         try:
-            if len(digits) >= 4:
+            if len(digits) == 4:
                 thickness = int(digits[-2:]) / 100.0
                 camber = int(digits[0]) / 100.0
                 camber_loc = int(digits[1]) / 10.0 if int(digits[1]) > 0 else 0.4
-            if len(digits) == 5:
+            elif len(digits) >= 5:
                 thickness = int(digits[-2:]) / 100.0
-                camber, camber_loc = 0.02, 0.30
+                # 6 系列对称层流翼型（如 64012/65012）保持零弯度，230xx 用小弯度
+                if digits.startswith("6") and digits[2] == "0":
+                    camber, camber_loc = 0.0, 0.40
+                else:
+                    camber, camber_loc = 0.018, 0.15
         except (ValueError, IndexError):
             pass
         camber = min(max(camber, 0.0), 0.09)
@@ -314,10 +491,11 @@ class VSPBridge:
         self._xsec_parm(xsec, "ThickChord", thickness)
 
     def _begin_model(self) -> None:
-        vsp = self.vsp
-        vsp.ClearVSPModel()
-        vsp.VSPCheckSetup()
-        self.components = []
+        with VSP_API_LOCK:
+            vsp = self.vsp
+            vsp.ClearVSPModel()
+            vsp.VSPCheckSetup()
+            self.components = []
 
     def _register(self, component: Component) -> Component:
         self.components.append(component)
@@ -445,11 +623,13 @@ class VSPBridge:
                  sweep_location: float = 0.25, root_y_m: float = 0.0,
                  full_span_m: float | None = None,
                  full_area_m2: float | None = None,
-                 full_root_chord_m: float | None = None) -> Component:
+                 full_root_chord_m: float | None = None,
+                 incidence_deg: float = 0.0) -> Component:
         """构建梯形机翼/尾面。
 
         ``span_m`` 在 ``symmetry=True`` 时表示全展长，否则表示单侧展长；
-        ``x_le_m`` 为翼根前缘 X 坐标（机头为 0，向后为正）。
+        ``x_le_m`` 为翼根前缘 X 坐标（机头为 0，向后为正）；
+        ``incidence_deg`` 为翼根整体安装角（正值抬头），``twist_deg`` 为翼尖相对翼根的几何扭转（负值洗出/washout）。
         """
         vsp = self.vsp
         wid = vsp.AddGeom("WING", "")
@@ -465,6 +645,7 @@ class VSPBridge:
         semi_span_m = max(semi_span_m, 0.01)
         semi_span_ft = semi_span_m * M_TO_FT
         xss = vsp.GetXSecSurf(wid, 0)
+        xsec0 = vsp.GetXSec(xss, 0)
         xsec = vsp.GetXSec(xss, 1)
         self._xsec_parm(xsec, "Span", semi_span_ft, required=True)
         self._xsec_parm(xsec, "Root_Chord", float(root_chord_m) * M_TO_FT, required=True)
@@ -472,7 +653,11 @@ class VSPBridge:
         self._xsec_parm(xsec, "Sweep", float(sweep_deg))
         self._xsec_parm(xsec, "Sweep_Location", float(sweep_location))
         self._xsec_parm(xsec, "Dihedral", float(dihedral_deg))
-        self._xsec_parm(xsec, "Twist", float(twist_deg))
+        inc = float(incidence_deg or 0.0)
+        tw = float(twist_deg or 0.0)
+        if abs(inc) > 1e-9:
+            self._xsec_parm(xsec0, "Twist", inc)
+        self._xsec_parm(xsec, "Twist", inc + tw)
         self._set_airfoil(wid, 0, airfoil)
         self._set_airfoil(wid, 1, airfoil_tip or airfoil)
         vsp.Update()
@@ -500,17 +685,83 @@ class VSPBridge:
             "taper_ratio": taper,
             "sweep_deg": float(sweep_deg),
             "dihedral_deg": float(dihedral_deg),
-            "twist_deg": float(twist_deg),
+            "twist_deg": tw,
+            "incidence_deg": inc,
             "x_le_m": float(x_le_m),
             "z_m": float(z_m),
             "airfoil": airfoil,
             "symmetry": bool(symmetry),
-            "aspect_ratio": (total_span ** 2 / area) if area else 0.0,
+            "aspect_ratio": (total_span ** 2 / full_area) if full_area else 0.0,
+            "exposed_aspect_ratio": (exposed_span ** 2 / area) if area else 0.0,
         }
         component = Component(role, name, wid, params)
         self._register(component)
         self._log("info", f"{role} {name}: 展长 {total_span:.2f} m，面积 {area:.3f} m²，"
-                           f"AR {params['aspect_ratio']:.1f}，后掠 {sweep_deg:.1f}°")
+                           f"AR {params['aspect_ratio']:.1f}，后掠 {sweep_deg:.1f}°"
+                           + (f"，安装角 {inc:+.1f}°" if abs(inc) > 1e-6 else "")
+                           + (f"，扭转 {tw:+.1f}°" if abs(tw) > 1e-6 else ""))
+        return component
+
+    def add_winglets(self, name: str = "Winglet", height_m: float = 0.30,
+                     root_chord_m: float = 0.25, tip_chord_m: float = 0.14,
+                     cant_deg: float = 82.0, sweep_deg: float = 35.0,
+                     x_le_m: float = 0.7, y_m: float = 1.6, z_m: float = 0.04,
+                     airfoil: str = "NACA0012") -> Component:
+        """构建左右对称翼梢小翼（绕 X 轴旋转 cant_deg、截面 Dihedral=0，杜绝根部投影膨胀与 82° 扭曲）。"""
+        vsp = self.vsp
+        height = max(float(height_m), 0.05)
+        tip_y = max(float(y_m), 0.05)
+        root_c = max(float(root_chord_m), 0.04)
+        tip_c = max(float(tip_chord_m), 0.03)
+        wid = vsp.AddGeom("WING", "")
+        vsp.SetGeomName(wid, name)
+        # Sym_Planar_Flag=2（XZ 平面对称）将 +Y 侧小翼及 X_Rotation 完整镜像到 -Y 侧翼尖
+        self._sp(wid, "Sym_Planar_Flag", "Sym", 2)
+        self._sp(wid, "X_Location", "XForm", float(x_le_m) * M_TO_FT)
+        self._sp(wid, "Y_Location", "XForm", tip_y * M_TO_FT)
+        self._sp(wid, "Z_Location", "XForm", float(z_m) * M_TO_FT)
+        self._sp(wid, "X_Rotation", "XForm", float(cant_deg))
+        xss = vsp.GetXSecSurf(wid, 0)
+        xsec = vsp.GetXSec(xss, 1)
+        self._xsec_parm(xsec, "Span", height * M_TO_FT, required=True)
+        self._xsec_parm(xsec, "Root_Chord", root_c * M_TO_FT, required=True)
+        self._xsec_parm(xsec, "Tip_Chord", tip_c * M_TO_FT, required=True)
+        self._xsec_parm(xsec, "Sweep", float(sweep_deg))
+        self._xsec_parm(xsec, "Sweep_Location", 0.25)
+        self._xsec_parm(xsec, "Dihedral", 0.0)
+        self._xsec_parm(xsec, "Twist", 0.0)
+        self._set_airfoil(wid, 0, airfoil)
+        self._set_airfoil(wid, 1, airfoil)
+        vsp.Update()
+
+        panel_area = 0.5 * (root_c + tip_c) * height
+        total_area = 2.0 * panel_area
+        proj_v = total_area * math.sin(math.radians(abs(float(cant_deg))))
+        params = {
+            "span_m": 2.0 * height,
+            "panel_height_m": height,
+            "root_chord_m": root_c,
+            "tip_chord_m": tip_c,
+            "area_m2": total_area,
+            "panel_area_m2": panel_area,
+            "total_area_m2": total_area,
+            "projected_vertical_m2": proj_v,
+            "taper_ratio": tip_c / root_c if root_c else 0.0,
+            "cant_deg": float(cant_deg),
+            "sweep_deg": float(sweep_deg),
+            "x_le_m": float(x_le_m),
+            "y_m": tip_y,
+            "z_m": float(z_m),
+            "airfoil": airfoil,
+            "symmetry": True,
+        }
+        component = Component("winglet", name, wid, params)
+        self._register(component)
+        self._log(
+            "info",
+            f"翼梢小翼 {name}: 单侧高 {height:.2f} m，外倾 {cant_deg:.1f}°，"
+            f"双侧总面积 {total_area:.3f} m²，等效垂直投影 {proj_v:.3f} m²",
+        )
         return component
 
     def add_vtail_pair(self, name: str = "VTail", panel_span_m: float = 0.9,
@@ -543,8 +794,8 @@ class VSPBridge:
 
         taper = float(tip_chord_m) / float(root_chord_m) if root_chord_m else 0.0
         panel_area = 0.5 * (float(root_chord_m) + float(tip_chord_m)) * float(panel_span_m)
-        projected_h = 2.0 * panel_area * math.cos(math.radians(dihedral_deg))
-        projected_v = 2.0 * panel_area * math.sin(math.radians(dihedral_deg))
+        projected_h = 2.0 * panel_area * abs(math.cos(math.radians(dihedral_deg)))
+        projected_v = 2.0 * panel_area * abs(math.sin(math.radians(dihedral_deg)))
         params = {
             "panel_span_m": float(panel_span_m),
             "root_chord_m": float(root_chord_m),
@@ -709,6 +960,11 @@ class VSPBridge:
     def set_parameter(self, component_name: str, parm_name: str, value: float,
                       group: str | None = None) -> dict[str, Any]:
         """按参数名修改已建几何参数（例如 Span / Root_Chord / X_Rel_Location）。"""
+        with VSP_API_LOCK:
+            return self._set_parameter_locked(component_name, parm_name, value, group)
+
+    def _set_parameter_locked(self, component_name: str, parm_name: str, value: float,
+                              group: str | None = None) -> dict[str, Any]:
         vsp = self.vsp
         component = self._find_component(component_name)
         geom_id = component.geom_id
@@ -741,28 +997,29 @@ class VSPBridge:
 
     def get_geometry(self) -> dict[str, Any]:
         """返回当前模型的几何摘要（供工具 / 报告 / 调试使用）。"""
-        components: list[dict[str, Any]] = []
-        if self._vsp is not None:
-            try:
-                for component in self.components:
-                    info = component.to_dict()
-                    try:
-                        bbox_min = self.vsp.GetGeomBBoxMin(component.geom_id)
-                        bbox_max = self.vsp.GetGeomBBoxMax(component.geom_id)
-                        info["bbox_m"] = {
-                            "min": [round(v * FT_TO_M, 4) for v in
-                                    (bbox_min.x(), bbox_min.y(), bbox_min.z())],
-                            "max": [round(v * FT_TO_M, 4) for v in
-                                    (bbox_max.x(), bbox_max.y(), bbox_max.z())],
-                        }
-                    except Exception:
-                        info["bbox_m"] = None
-                    components.append(info)
-            except Exception:
-                components = [c.to_dict() for c in self.components]
-        totals = self._aggregate_geometry()
-        return {"components": components, "totals": totals,
-                "vsp3_path": self.vsp3_path, "openvsp_version": self.version()}
+        with VSP_API_LOCK:
+            components: list[dict[str, Any]] = []
+            if self._vsp is not None:
+                try:
+                    for component in self.components:
+                        info = component.to_dict()
+                        try:
+                            bbox_min = self.vsp.GetGeomBBoxMin(component.geom_id)
+                            bbox_max = self.vsp.GetGeomBBoxMax(component.geom_id)
+                            info["bbox_m"] = {
+                                "min": [round(v * FT_TO_M, 4) for v in
+                                        (bbox_min.x(), bbox_min.y(), bbox_min.z())],
+                                "max": [round(v * FT_TO_M, 4) for v in
+                                        (bbox_max.x(), bbox_max.y(), bbox_max.z())],
+                            }
+                        except Exception:
+                            info["bbox_m"] = None
+                        components.append(info)
+                except Exception:
+                    components = [c.to_dict() for c in self.components]
+            totals = self._aggregate_geometry()
+            return {"components": components, "totals": totals,
+                    "vsp3_path": self.vsp3_path, "openvsp_version": self.version()}
 
     def _aggregate_geometry(self) -> dict[str, Any]:
         """汇总全机几何参数（SI）。"""
@@ -777,10 +1034,12 @@ class VSPBridge:
                 totals["wing_mac_m"] = float(params.get("mac_m", 0.0))
                 totals["aspect_ratio"] = float(params.get("aspect_ratio", 0.0))
                 totals["sweep_deg"] = float(params.get("sweep_deg", 0.0))
-            elif component.role in ("htail", "vtail"):
+            elif component.role in ("htail", "vtail", "canard"):
                 totals["tail_area_m2"] += float(params.get("area_m2", 0.0))
-            elif component.role == "vtail_pair":
-                totals["tail_area_m2"] += float(params.get("total_area_m2", 0.0))
+            elif component.role in ("vtail_pair", "winglet"):
+                totals["tail_area_m2"] += float(params.get("total_area_m2", params.get("area_m2", 0.0)))
+            elif component.role == "tandem_wing":
+                totals["tandem_wing_area_m2"] = float(params.get("area_m2", 0.0))
             elif component.role == "fuselage":
                 totals["fuselage_length_m"] = float(params.get("length_m", 0.0))
                 totals["fuselage_max_diameter_m"] = float(
@@ -794,6 +1053,10 @@ class VSPBridge:
 
         永不抛异常；返回 ``{ok, path, wing, fuselage, wings, error}``。
         """
+        with VSP_API_LOCK:
+            return self._read_model_parameters_locked(vsp3_path)
+
+    def _read_model_parameters_locked(self, vsp3_path: str | Path) -> dict[str, Any]:
         vsp = self.vsp
         path = Path(str(vsp3_path))
         result: dict[str, Any] = {
@@ -803,9 +1066,16 @@ class VSPBridge:
         if not path.is_file():
             result["error"] = f"seed 模型不存在: {path}"
             return result
+        stage_dir: Path | None = None
         try:
             vsp.ClearVSPModel()
-            vsp.ReadVSPFile(str(path))
+            read_target = path
+            if not _is_ascii_path(path):
+                stage_dir = ascii_temp_root("openvsp_vsp3_stage") / f"in_{uuid.uuid4().hex[:8]}"
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                read_target = stage_dir / "case_in.vsp3"
+                shutil.copy2(path, read_target)
+            vsp.ReadVSPFile(str(read_target))
             vsp.Update()
             geoms = list(vsp.FindGeoms())
             result["component_count"] = len(geoms)
@@ -896,12 +1166,22 @@ class VSPBridge:
                     xss = vsp.GetXSecSurf(gid, 0)
                     for index in range(vsp.GetNumXSec(xss)):
                         xsec = vsp.GetXSec(xss, index)
+                        found_xsec = False
                         for parm_name in ("Ellipse_Height", "Ellipse_Width"):
                             parm_id = vsp.GetXSecParm(xsec, parm_name)
                             if parm_id:
+                                found_xsec = True
                                 max_diameter_m = max(
                                     max_diameter_m,
                                     float(vsp.GetParmVal(parm_id)) * FT_TO_M)
+                        if not found_xsec:
+                            for parm_name in ("Super_Height", "Super_Width",
+                                              "Circle_Diameter", "Width", "Height"):
+                                parm_id = vsp.GetXSecParm(xsec, parm_name)
+                                if parm_id:
+                                    max_diameter_m = max(
+                                        max_diameter_m,
+                                        float(vsp.GetParmVal(parm_id)) * FT_TO_M)
                     result["fuselage"] = {
                         "length_m": round(length_m, 4) if length_m else None,
                         "max_diameter_m": round(max_diameter_m, 4) if max_diameter_m else None,
@@ -912,11 +1192,28 @@ class VSPBridge:
         except Exception as exc:  # pragma: no cover - 兼容性兜底
             result["error"] = f"{type(exc).__name__}: {exc}"
         finally:
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
             try:
                 vsp.ClearVSPModel()
             except Exception:
                 pass
         return result
+
+    @staticmethod
+    def find_set_index_by_name(vsp_mod: Any, set_name: str) -> int:
+        """按名称安全查找 OpenVSP 几何集索引，避免 vsp.GetSetIndex 触发 C++ Error Code 5 刷屏。"""
+        try:
+            n_sets = int(vsp_mod.GetNumSets())
+            for idx in range(n_sets):
+                if str(vsp_mod.GetSetName(idx)) == set_name:
+                    return idx
+            return -1
+        except Exception:
+            try:
+                return int(vsp_mod.GetSetIndex(set_name))
+            except Exception:
+                return -1
 
     # ------------------------------------------------------------------ 保存 / 导出
     def configure_vspaero_thin_set(self, set_name: str = "VSPAERO_THIN") -> int | None:
@@ -931,15 +1228,14 @@ class VSPBridge:
         """
         vsp = self.vsp
         try:
-            try:
-                index = int(vsp.GetSetIndex(set_name))
-            except Exception:
-                index = -1
+            index = self.find_set_index_by_name(vsp, set_name)
             if not index or index <= 0:
                 index = 4  # 默认模型中 1=Shown, 2=Not_Shown, 3=Set_0, 4=Set_1
                 vsp.SetSetName(index, set_name)
             for component in self.components:
-                is_thin = component.role in ("wing", "canard", "tandem_wing", "htail", "vtail", "vtail_pair")
+                is_thin = component.role in (
+                    "wing", "canard", "tandem_wing", "htail", "vtail", "vtail_pair", "winglet"
+                )
                 try:
                     vsp.SetSetFlag(component.geom_id, index, bool(is_thin))
                 except Exception:
@@ -953,73 +1249,138 @@ class VSPBridge:
             return None
 
     def save_vsp3(self, path: str | Path) -> str:
-        vsp = self.vsp
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        vsp.Update()
-        vsp.WriteVSPFile(str(target), vsp.SET_ALL)
-        self.vsp3_path = str(target)
-        self._log("info", f"已保存 VSP 模型: {target}")
-        return str(target)
+        with VSP_API_LOCK:
+            vsp = self.vsp
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            vsp.Update()
+            if _is_ascii_path(target):
+                vsp.WriteVSPFile(str(target), vsp.SET_ALL)
+            else:
+                stage_dir = ascii_temp_root("openvsp_vsp3_stage") / f"out_{uuid.uuid4().hex[:8]}"
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    staged = stage_dir / "model_out.vsp3"
+                    vsp.WriteVSPFile(str(staged), vsp.SET_ALL)
+                    if not staged.is_file():
+                        raise VSPError(f"OpenVSP 未生成临时 VSP3 文件: {staged}")
+                    shutil.copy2(staged, target)
+                finally:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+            if not target.is_file():
+                raise VSPError(f"保存 VSP3 模型失败（文件不存在）: {target}")
+            self.vsp3_path = str(target)
+            self._log("info", f"已保存 VSP 模型: {target}")
+            return str(target)
 
     def export(self, path: str | Path, fmt: str = "stl",
                component_name: str | None = None) -> str:
         """导出 STL / DegenGeom CSV / 其他 OpenVSP 支持格式。"""
-        vsp = self.vsp
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fmt = fmt.lower().strip().lstrip(".")
-        if fmt in ("stl", "stlb", "obj", "step", "stp", "iges", "igs", "csv"):
-            if component_name:
-                component = self._find_component(component_name)
-                geom_set = component.geom_id
-            else:
-                geom_set = vsp.SET_ALL
-            if fmt == "csv":
-                self.compute_degen_geometry(target)
-                return str(target)
-            export_type = {
-                "stl": getattr(vsp, "EXPORT_STL", None),
-                "stlb": getattr(vsp, "EXPORT_STLB", None),
-                "obj": getattr(vsp, "EXPORT_OBJ", None),
-                "step": getattr(vsp, "EXPORT_STEP", None),
-                "stp": getattr(vsp, "EXPORT_STEP", None),
-                "iges": getattr(vsp, "EXPORT_IGES", None),
-                "igs": getattr(vsp, "EXPORT_IGES", None),
-            }.get(fmt)
-            if export_type is None:
-                raise VSPError(f"不支持的导出格式: {fmt}")
-            if fmt in ("stl", "stlb", "obj"):
-                # 部分版本没有 STEP/IGES 导出，失败时降级
-                try:
-                    vsp.ExportFile(str(target), geom_set, export_type)
+        with VSP_API_LOCK:
+            vsp = self.vsp
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fmt = fmt.lower().strip().lstrip(".")
+            if fmt in ("stl", "obj", "step", "stp", "iges", "igs", "csv"):
+                temp_set_index: int | None = None
+                if component_name:
+                    component = self._find_component(component_name)
+                    # vsp.ExportFile 需要整型 geometry set 索引，而非字符串 geom_id
+                    temp_set_index = getattr(vsp, "SET_FIRST_USER", 3) + 15
+                    for gid in vsp.FindGeoms():
+                        try:
+                            vsp.SetSetFlag(gid, temp_set_index, gid == component.geom_id)
+                        except Exception:
+                            pass
+                    geom_set = temp_set_index
+                else:
+                    geom_set = vsp.SET_ALL
+                if fmt == "csv":
+                    self.compute_degen_geometry(target)
+                    if not target.is_file():
+                        raise VSPError(f"导出 CSV 失败（文件不存在）: {target}")
                     return str(target)
-                except Exception:
-                    pass
-            vsp.ExportFile(str(target), geom_set, export_type)
-            return str(target)
-        raise VSPError(f"不支持的导出格式: {fmt}")
+                export_type = {
+                    "stl": getattr(vsp, "EXPORT_STL", None),
+                    "obj": getattr(vsp, "EXPORT_OBJ", None),
+                    "step": getattr(vsp, "EXPORT_STEP", None),
+                    "stp": getattr(vsp, "EXPORT_STEP", None),
+                    "iges": getattr(vsp, "EXPORT_IGES", None),
+                    "igs": getattr(vsp, "EXPORT_IGES", None),
+                }.get(fmt)
+                if export_type is None:
+                    raise VSPError(f"不支持的导出格式: {fmt}")
+                stage_dir: Path | None = None
+                try:
+                    if _is_ascii_path(target):
+                        vsp.ExportFile(str(target), geom_set, export_type)
+                    else:
+                        stage_dir = ascii_temp_root("openvsp_export_stage") / f"exp_{uuid.uuid4().hex[:8]}"
+                        stage_dir.mkdir(parents=True, exist_ok=True)
+                        staged = stage_dir / f"export{target.suffix or ('.' + fmt)}"
+                        vsp.ExportFile(str(staged), geom_set, export_type)
+                        if not staged.is_file():
+                            raise VSPError(f"OpenVSP 导出 {fmt.upper()} 未生成临时文件: {staged}")
+                        shutil.copy2(staged, target)
+                finally:
+                    if stage_dir is not None:
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+                    if temp_set_index is not None:
+                        for gid in vsp.FindGeoms():
+                            try:
+                                vsp.SetSetFlag(gid, temp_set_index, False)
+                            except Exception:
+                                pass
+                if not target.is_file():
+                    raise VSPError(f"导出 {fmt.upper()} 失败（文件不存在）: {target}")
+                return str(target)
+            raise VSPError(f"不支持的导出格式: {fmt}")
 
     def compute_degen_geometry(self, target_csv: str | Path | None = None) -> dict[str, Any]:
-        """调用 CompGeom/DegenGeom，导出退化几何 CSV。"""
+        """调用 CompGeom/DegenGeom，直接指定目标 CSV 路径导出退化几何（避免自拷贝文件锁与中文路径问题）。"""
+        with VSP_API_LOCK:
+            return self._compute_degen_geometry_locked(target_csv)
+
+    def _compute_degen_geometry_locked(self, target_csv: str | Path | None = None) -> dict[str, Any]:
         vsp = self.vsp
         types = int(getattr(vsp, "DEGEN_GEOM_CSV_TYPE", 1))
-        try:
-            vsp.ComputeDegenGeom(int(vsp.SET_ALL), types)
-        except Exception as exc:
-            raise VSPError(f"计算退化几何失败: {exc}") from exc
-        files = []
-        for pattern in ("*_DegenGeom.csv", "*DegenGeom*.csv", "*.csv"):
-            found = glob.glob(pattern)
-            if found:
-                files.extend(found)
-        result = {"ok": True, "csv_candidates": sorted(set(files))}
-        if target_csv is not None and files:
-            target = Path(target_csv)
+        target = Path(target_csv).resolve() if target_csv is not None else None
+        stage_dir: Path | None = None
+        vsp_target = target
+        if target is not None:
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(sorted(set(files))[-1], target)
-            result["csv_path"] = str(target)
-        return result
+            if not _is_ascii_path(target):
+                stage_dir = ascii_temp_root("openvsp_export_stage") / f"degen_{uuid.uuid4().hex[:8]}"
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                vsp_target = stage_dir / "model_degen.csv"
+            try:
+                vsp.SetComputationFileName(types, str(vsp_target))
+            except Exception:
+                pass
+        try:
+            try:
+                vsp.ComputeDegenGeom(int(vsp.SET_ALL), types)
+            except Exception as exc:
+                raise VSPError(f"计算退化几何失败: {exc}") from exc
+            if vsp_target is not None and vsp_target.is_file():
+                if target is not None and vsp_target != target:
+                    shutil.copy2(vsp_target, target)
+                return {"ok": True, "csv_candidates": [str(target)], "csv_path": str(target)}
+            files = []
+            for pattern in ("*_DegenGeom.csv", "*DegenGeom*.csv"):
+                found = glob.glob(pattern)
+                if found:
+                    files.extend(found)
+            result = {"ok": True, "csv_candidates": sorted(set(files))}
+            if target is not None and files:
+                src = Path(sorted(set(files), key=lambda p: os.path.getmtime(p))[-1]).resolve()
+                if src != target:
+                    shutil.copy2(src, target)
+                result["csv_path"] = str(target)
+            return result
+        finally:
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
     # ------------------------------------------------------------------ VSPAERO
     def _generate_degen_subprocess(self, vsp3_path: str) -> dict[str, Any] | None:
@@ -1035,6 +1396,7 @@ class VSPBridge:
             completed = subprocess.run(
                 command, cwd=str(Path(vsp3_path).parent), capture_output=True,
                 encoding="utf-8", errors="replace", timeout=max(self.timeout_s, 120.0),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             self._log("warn", f"退化几何子进程失败: {exc}")
@@ -1059,30 +1421,43 @@ class VSPBridge:
 
     def _generate_degen_inprocess(self, vsp3_path: str) -> dict[str, Any]:
         """进程内生成退化几何（子进程不可用时的兜底）。"""
-        vsp = self.vsp
-        vsp.ClearVSPModel()
-        vsp.ReadVSPFile(str(vsp3_path))
-        vsp.Update()
-        vsp.SetAnalysisInputDefaults("VSPAEROComputeGeometry")
-        try:
-            thin_set_index = int(vsp.GetSetIndex("VSPAERO_THIN"))
-            if thin_set_index > 0:
-                vsp.SetIntAnalysisInput("VSPAEROComputeGeometry", "ThinGeomSet",
-                                        [int(thin_set_index)])
-                vsp.SetIntAnalysisInput("VSPAEROComputeGeometry", "GeomSet", [-1])
-        except Exception:
-            pass
-        vsp.ExecAnalysis("VSPAEROComputeGeometry")
-        vsp.Update()
-        stem = Path(vsp3_path).stem
-        folder = Path(vsp3_path).parent
-        return {
-            "vspgeom_path": str(folder / f"{stem}.vspgeom"),
-            "vkey_path": str(folder / f"{stem}.vkey"),
-            "csf_path": str(folder / f"{stem}.csf"),
-            "folder": str(folder),
-            "stem": stem,
-        }
+        with VSP_API_LOCK:
+            vsp = self.vsp
+            vsp.ClearVSPModel()
+            vsp.ReadVSPFile(str(vsp3_path))
+            vsp.Update()
+            vsp.SetAnalysisInputDefaults("VSPAEROComputeGeometry")
+            thin_set_index = self.find_set_index_by_name(vsp, "VSPAERO_THIN")
+            has_fuselage = False
+            try:
+                for gid in vsp.FindGeoms():
+                    if str(vsp.GetGeomTypeName(gid)).upper() == "FUSELAGE":
+                        has_fuselage = True
+                        break
+            except Exception:
+                pass
+            if thin_set_index and thin_set_index > 0:
+                try:
+                    vsp.SetIntAnalysisInput("VSPAEROComputeGeometry", "ThinGeomSet",
+                                            [int(thin_set_index)])
+                    vsp.SetIntAnalysisInput("VSPAEROComputeGeometry", "GeomSet", [-1])
+                except Exception as exc:
+                    raise VSPError(f"无法设置 VSPAERO_THIN 薄面几何集（避免机身混入 VLM）: {exc}") from exc
+            elif has_fuselage:
+                raise VSPError(
+                    "模型包含机身但缺少 VSPAERO_THIN 薄面几何集，拒绝以默认 ThinGeomSet=1（含机身）运行 VSPAERO"
+                )
+            vsp.ExecAnalysis("VSPAEROComputeGeometry")
+            vsp.Update()
+            stem = Path(vsp3_path).stem
+            folder = Path(vsp3_path).parent
+            return {
+                "vspgeom_path": str(folder / f"{stem}.vspgeom"),
+                "vkey_path": str(folder / f"{stem}.vkey"),
+                "csf_path": str(folder / f"{stem}.csf"),
+                "folder": str(folder),
+                "stem": stem,
+            }
 
     def prepare_vspaero_geometry(self, vsp3_path: str | Path,
                                  prefer_subprocess: bool = True) -> dict[str, Any]:
@@ -1094,6 +1469,35 @@ class VSPBridge:
         vsp3_path = str(vsp3_path)
         if not Path(vsp3_path).is_file():
             raise VSPError(f"VSP3 文件不存在: {vsp3_path}")
+        if _needs_cli_staging(vsp3_path):
+            # 非 ASCII 或含空格路径透明中转至纯 ASCII 无空格临时目录再回拷
+            src_p = Path(vsp3_path)
+            stem = src_p.stem
+            folder = src_p.parent
+            ascii_stem = stem if (stem.isascii() and " " not in stem) else "model"
+            stage_dir = ascii_temp_root("openvsp_degen_stage") / f"dg_{uuid.uuid4().hex[:8]}"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                staged_vsp3 = stage_dir / f"{ascii_stem}.vsp3"
+                shutil.copy2(src_p, staged_vsp3)
+                staged_res = self.prepare_vspaero_geometry(
+                    staged_vsp3, prefer_subprocess=prefer_subprocess
+                )
+                for ext in (".vspgeom", ".vkey", ".csf"):
+                    src_f = stage_dir / f"{ascii_stem}{ext}"
+                    if src_f.is_file():
+                        shutil.copy2(src_f, folder / f"{stem}{ext}")
+                staged_res.update({
+                    "vspgeom_path": str(folder / f"{stem}.vspgeom"),
+                    "vkey_path": str(folder / f"{stem}.vkey"),
+                    "csf_path": str(folder / f"{stem}.csf"),
+                    "folder": str(folder),
+                    "stem": stem,
+                })
+                self.vsp3_path = vsp3_path
+                return staged_res
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
         stem = Path(vsp3_path).stem
         folder = Path(vsp3_path).parent
         result = {
@@ -1148,9 +1552,12 @@ class VSPBridge:
                 float(flow.get("sound_speed_ms", 340.0)), 1e-6)
         reynolds = flow.get("reynolds")
         if reynolds is None:
-            mu = 1.7894e-5
+            mu = flow.get("viscosity_pas")
+            if mu is None:
+                temp_k = float(flow.get("temperature_k") or ISA_T0)
+                mu = 1.458e-6 * (temp_k ** 1.5) / (temp_k + 110.4)
             reynolds = (float(flow["density_kgm3"]) * float(flow["velocity_ms"])
-                        * float(ref["cref_m"]) / mu)
+                        * float(ref["cref_m"]) / max(float(mu), 1e-9))
         alphas = ",".join(f"{float(a):.4f}" for a in aoa_list)
         beta_text = ",".join(f"{float(b):.4f}" for b in betas)
         lines = [
@@ -1194,6 +1601,7 @@ class VSPBridge:
             completed = subprocess.run(
                 command, cwd=str(out), capture_output=True, encoding="utf-8",
                 errors="replace", timeout=self.timeout_s,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             elapsed = time.time() - started
             stdout = completed.stdout or ""
@@ -1250,6 +1658,66 @@ class VSPBridge:
         if not Path(vsp3_path).is_file():
             raise VSPError(f"VSP3 文件不存在: {vsp3_path}")
 
+        if _needs_cli_staging(vsp3_path) or _needs_cli_staging(out):
+            # 非 ASCII 或含空格路径：透明中转至纯 ASCII 无空格工作目录运行 VSPAERO 后回拷全部产物
+            ascii_stem = stem if (stem.isascii() and " " not in stem) else "model"
+            stage_dir = ascii_temp_root("openvsp_vspaero_runs") / f"run_{uuid.uuid4().hex[:8]}"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                staged_vsp3 = stage_dir / f"{ascii_stem}.vsp3"
+                shutil.copy2(vsp3_path, staged_vsp3)
+                staged_res = self.run_vspaero(
+                    staged_vsp3,
+                    stage_dir,
+                    ref=ref,
+                    flow=flow,
+                    aoa_list=aoa_list,
+                    betas=betas,
+                    stability=stability,
+                    stability_alpha_deg=stability_alpha_deg,
+                    wake_iters=wake_iters,
+                    n_cpu=n_cpu,
+                )
+                for item in stage_dir.iterdir():
+                    if not item.is_file() or item.name == f"{ascii_stem}.vsp3":
+                        continue
+                    dst_name = (
+                        stem + item.name[len(ascii_stem):]
+                        if item.name.startswith(ascii_stem)
+                        else item.name
+                    )
+                    try:
+                        shutil.copy2(item, out / dst_name)
+                    except OSError:
+                        pass
+
+                def _remap(p: str | None) -> str | None:
+                    if not p:
+                        return p
+                    name = Path(p).name
+                    dst_name = (
+                        stem + name[len(ascii_stem):]
+                        if name.startswith(ascii_stem)
+                        else name
+                    )
+                    return str(out / dst_name)
+
+                staged_res["stem"] = stem
+                staged_res["polar_path"] = _remap(staged_res.get("polar_path"))
+                staged_res["stab_path"] = _remap(staged_res.get("stab_path"))
+                staged_res["vspgeom_path"] = _remap(staged_res.get("vspgeom_path"))
+                staged_res["csf_path"] = _remap(staged_res.get("csf_path"))
+                for run_item in staged_res.get("runs") or []:
+                    if isinstance(run_item, dict):
+                        if run_item.get("base"):
+                            run_item["base"] = _remap(run_item["base"])
+                        if run_item.get("polar_path"):
+                            run_item["polar_path"] = _remap(run_item["polar_path"])
+                self.vsp3_path = vsp3_path
+                return staged_res
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
         prep = self.prepare_vspaero_geometry(vsp3_path)
         runs: list[dict[str, Any]] = []
 
@@ -1284,6 +1752,12 @@ class VSPBridge:
             low, high = min(aoa_list), max(aoa_list)
             stability_alpha_deg = min(max(float(stability_alpha_deg), low), high)
             stab_base = str(out / f"{stem}_stability")
+            candidate = stab_base + ".stab"
+            try:
+                if Path(candidate).is_file():
+                    Path(candidate).unlink()
+            except OSError:
+                pass
             self._copy_vspaero_inputs(prep, stab_base)
             Path(stab_base + ".vspaero").write_text(
                 self._vspaero_config(ref, flow, [stability_alpha_deg], [0.0],
@@ -1293,16 +1767,15 @@ class VSPBridge:
             stab_run["base"] = stab_base
             stab_run["kind"] = "stability"
             runs.append(stab_run)
-            candidate = stab_base + ".stab"
-            if Path(candidate).is_file():
+            if stab_run["returncode"] == 0 and Path(candidate).is_file():
                 stab_path = str(candidate)
                 try:
                     stab_result = self.parse_stab(candidate)
                 except Exception as exc:  # pragma: no cover - 解析容错
                     self._log("warn", f"解析 .stab 失败: {exc}")
             else:
-                self._log("warn", "稳定性求解未生成 .stab 文件，静稳定裕度将用 "
-                                   "polar 斜率法降级估计")
+                self._log("warn", f"稳定性求解未成功生成 .stab（returncode={stab_run['returncode']}），"
+                                   "静稳定裕度将用 polar 斜率法降级估计")
         else:
             self._log("warn", "未启用稳定性分析（-stab），静稳定裕度将用 polar 斜率法估计")
 
@@ -1342,6 +1815,64 @@ class VSPBridge:
         result["rows"] = rows
         result["xcg_shift_m"] = round(float(xcg_new_m) - float(xcg_old_m), 5)
         return result
+
+    @staticmethod
+    def shift_stability_derivatives(
+        derivatives: dict[str, Any],
+        xcg_old_m: float,
+        xcg_new_m: float,
+        cref_m: float,
+        bref_m: float | None = None,
+    ) -> dict[str, Any]:
+        """将静/动稳定性导数从旧参考重心刚体平移至新设计重心。
+
+        Δx = xcg_new - xcg_old（OpenVSP +X 向后为正）：
+        - Cmα' = Cmα + CLα * (Δx / Cref)
+        - CLq' = CLq - 2 * CLα * (Δx / Cref)
+        - Cmq' = Cmq + (Δx / Cref) * (CLq - 2 * Cmα) - 2 * CLα * (Δx / Cref)^2
+        - Cnβ' = Cnβ + Cyβ * (Δx / Bref)
+        - Cnr' = Cnr + 4 * Cnβ * (Δx / Bref) + 2 * Cyβ * (Δx / Bref)^2
+        """
+        shifted = dict(derivatives or {})
+        dx = float(xcg_new_m) - float(xcg_old_m)
+        if not cref_m or abs(dx) < 1e-12:
+            return shifted
+        delta_c = dx / float(cref_m)
+        cla = shifted.get("cl_alpha_per_rad")
+        cma = shifted.get("cm_alpha_per_rad")
+        clq = shifted.get("cl_q")
+        cmq = shifted.get("cm_q")
+        if cla is not None and cma is not None:
+            new_cma = float(cma) + float(cla) * delta_c
+            shifted["cm_alpha_per_rad_raw"] = float(cma)
+            shifted["cm_alpha_per_rad"] = new_cma
+            if abs(float(cla)) > 1e-9:
+                shifted["sm_from_derivatives"] = -new_cma / float(cla)
+            if clq is not None:
+                shifted["cl_q"] = float(clq) - 2.0 * float(cla) * delta_c
+            if cmq is not None and clq is not None:
+                shifted["cm_q"] = (
+                    float(cmq)
+                    + delta_c * (float(clq) - 2.0 * float(cma))
+                    - 2.0 * float(cla) * (delta_c ** 2)
+                )
+        if bref_m and abs(float(bref_m)) > 1e-9:
+            delta_b = dx / float(bref_m)
+            cnb = shifted.get("cn_beta_per_rad")
+            cyb = shifted.get("cy_beta_per_rad")
+            cnr = shifted.get("cn_r")
+            if cnb is not None and cyb is not None:
+                shifted["cn_beta_per_rad_raw"] = float(cnb)
+                shifted["cn_beta_per_rad"] = float(cnb) + float(cyb) * delta_b
+                if cnr is not None:
+                    shifted["cn_r"] = (
+                        float(cnr)
+                        + 4.0 * float(cnb) * delta_b
+                        + 2.0 * float(cyb) * (delta_b ** 2)
+                    )
+        shifted["xcg_reference_m"] = float(xcg_new_m)
+        shifted["derivatives_shifted_from_xcg_m"] = float(xcg_old_m)
+        return shifted
 
     # ------------------------------------------------------------------ 解析
     @staticmethod
@@ -1402,6 +1933,7 @@ class VSPBridge:
         in_perturbations = False
         coef_names = {"CFx", "CFy", "CFz", "CMx", "CMy", "CMz",
                       "CL", "CD", "CS", "CMl", "CMm", "CMn"}
+        deriv_columns = ["total", "alpha", "beta", "p", "q", "r", "mach", "u"]
         for line in lines:
             stripped = line.strip()
             if not stripped:
@@ -1425,14 +1957,17 @@ class VSPBridge:
                 in_perturbations = False
                 continue
             tokens = stripped.split()
-            if in_perturbations and len(tokens) >= 16:
+            if tokens and tokens[0] == "Coef" and len(tokens) >= 9:
+                deriv_columns = [tok.lower() for tok in tokens[1:]]
+                continue
+            if in_perturbations and len(tokens) >= 15:
                 name = tokens[0]
                 current["perturbations"][name] = _stab_row(tokens)
                 continue
             if tokens and tokens[0] in coef_names and len(tokens) >= 9 and current:
-                values = [_to_float(v) for v in tokens[1:9]]
-                current["derivatives"][tokens[0]] = dict(zip(
-                    ("total", "alpha", "beta", "p", "q", "r", "mach", "u"), values))
+                n_cols = min(len(deriv_columns), len(tokens) - 1)
+                values = [_to_float(v) for v in tokens[1:1 + n_cols]]
+                current["derivatives"][tokens[0]] = dict(zip(deriv_columns[:n_cols], values))
                 continue
             if stripped.startswith("SM"):
                 parts = stripped.split()
@@ -1490,6 +2025,10 @@ class VSPBridge:
               "control_surfaces": [{"component","name","u_start",...}]
             }
         """
+        with VSP_API_LOCK:
+            return self._build_geometry_locked(geometry)
+
+    def _build_geometry_locked(self, geometry: dict[str, Any]) -> dict[str, Any]:
         self._begin_model()
         fuselage = geometry.get("fuselage")
         if fuselage:
@@ -1515,6 +2054,7 @@ class VSPBridge:
                 sweep_deg=float(wing.get("sweep_deg", 0.0)),
                 dihedral_deg=float(wing.get("dihedral_deg", 2.0)),
                 twist_deg=float(wing.get("twist_deg", 0.0)),
+                incidence_deg=float(wing.get("incidence_deg", 0.0)),
                 x_le_m=float(wing.get("exposed_x_le_m", wing.get("x_le_m", 0.0))),
                 z_m=float(wing.get("exposed_z_m", wing.get("z_m", 0.0))),
                 airfoil=str(wing.get("airfoil", "NACA2412")),
@@ -1524,6 +2064,20 @@ class VSPBridge:
                 full_span_m=float(wing.get("span_m", 0.0)),
                 full_area_m2=wing.get("full_area_m2"),
                 full_root_chord_m=wing.get("full_root_chord_m"),
+            )
+        winglet = geometry.get("winglet")
+        if winglet:
+            self.add_winglets(
+                name=str(winglet.get("name", "Winglet")),
+                height_m=float(winglet.get("panel_height_m", winglet.get("height_m", 0.30))),
+                root_chord_m=float(winglet["root_chord_m"]),
+                tip_chord_m=float(winglet["tip_chord_m"]),
+                cant_deg=float(winglet.get("cant_deg", 82.0)),
+                sweep_deg=float(winglet.get("sweep_deg", 35.0)),
+                x_le_m=float(winglet.get("x_le_m", 0.0)),
+                y_m=float(winglet.get("y_m", 1.0)),
+                z_m=float(winglet.get("z_m", 0.0)),
+                airfoil=str(winglet.get("airfoil", "NACA0012")),
             )
         canard = geometry.get("canard")
         if canard:
@@ -1536,9 +2090,10 @@ class VSPBridge:
                 sweep_deg=float(canard.get("sweep_deg", 8.0)),
                 dihedral_deg=float(canard.get("dihedral_deg", 0.0)),
                 twist_deg=float(canard.get("twist_deg", 0.0)),
+                incidence_deg=float(canard.get("incidence_deg", 0.0)),
                 x_le_m=float(canard.get("exposed_x_le_m", canard.get("x_le_m", 0.0))),
                 z_m=float(canard.get("exposed_z_m", canard.get("z_m", 0.0))),
-                airfoil=str(canard.get("airfoil", "NACA0012")),
+                airfoil=str(canard.get("airfoil", "NACA2412")),
                 symmetry=True,
                 role="canard",
                 root_y_m=float(canard.get("root_y_m", 0.0)),
@@ -1557,9 +2112,10 @@ class VSPBridge:
                 sweep_deg=float(tandem.get("sweep_deg", 4.0)),
                 dihedral_deg=float(tandem.get("dihedral_deg", 2.0)),
                 twist_deg=float(tandem.get("twist_deg", 0.0)),
+                incidence_deg=float(tandem.get("incidence_deg", 0.0)),
                 x_le_m=float(tandem.get("exposed_x_le_m", tandem.get("x_le_m", 0.0))),
                 z_m=float(tandem.get("exposed_z_m", tandem.get("z_m", 0.0))),
-                airfoil=str(tandem.get("airfoil", "NACA0012")),
+                airfoil=str(tandem.get("airfoil", "NACA2412")),
                 symmetry=True,
                 role="tandem_wing",
                 root_y_m=float(tandem.get("root_y_m", 0.0)),
@@ -1717,7 +2273,7 @@ def _to_float(text: str) -> float:
 
 
 def _stab_row(tokens: list[str]) -> dict[str, Any]:
-    """解析 .stab 一行：case 名 / delta / units / 13 个系数。"""
+    """解析 .stab 一行：case 名 / delta / units / 12 个系数。"""
     names = ("CFx", "CFy", "CFz", "CMx", "CMy", "CMz",
              "CL", "CD", "CS", "CMl", "CMm", "CMn")
     row: dict[str, Any] = {"name": tokens[0]}
@@ -1725,7 +2281,7 @@ def _stab_row(tokens: list[str]) -> dict[str, Any]:
         row["delta"] = _to_float(tokens[1].replace("+", ""))
     if len(tokens) >= 3:
         row["units"] = tokens[2]
-    values = [_to_float(token) for token in tokens[3:16]]
+    values = [_to_float(token) for token in tokens[3:15]]
     row["values"] = dict(zip(names, values))
     return row
 
@@ -1745,7 +2301,9 @@ def derive_stability_derivatives(stab: dict[str, Any]) -> dict[str, Any]:
         "cl_q": cl.get("q"),
         "cm_q": cm.get("q"),
         "cl_p": cl_moment.get("p"),
+        "cl_r": cl_moment.get("r"),
         "cn_beta_per_rad": cn_moment.get("beta"),
+        "cn_p": cn_moment.get("p"),
         "cn_r": cn_moment.get("r"),
     }
     if result["cl_alpha_per_rad"] not in (None, 0) and result["cm_alpha_per_rad"] is not None:
@@ -1754,10 +2312,15 @@ def derive_stability_derivatives(stab: dict[str, Any]) -> dict[str, Any]:
 
 
 def summarize_polar(polar: dict[str, Any]) -> dict[str, Any]:
-    """从 polar 中提取关键气动指标（CLmax、L/Dmax、CD0、零升迎角等）。"""
-    rows = [row for row in polar.get("rows", []) if row.get("AoA") is not None]
-    if not rows:
+    """从 polar 中提取关键气动指标（默认筛选 Beta≈0 纵向极曲线，避免多侧滑角污染）。"""
+    all_rows = [row for row in polar.get("rows", []) if row.get("AoA") is not None]
+    if not all_rows:
         return {"ok": False, "error": "polar 无有效数据"}
+    beta_zero = [
+        row for row in all_rows
+        if row.get("Beta") is None or abs(_to_float(row.get("Beta"))) < 1e-6
+    ]
+    rows = beta_zero if beta_zero else all_rows
     valid = [row for row in rows if not math.isnan(row.get("CLtot", row.get("CL", float("nan"))))]
     if not valid:
         return {"ok": False, "error": "polar 升力系数无效"}
@@ -1776,7 +2339,7 @@ def summarize_polar(polar: dict[str, Any]) -> dict[str, Any]:
         return float("nan")
 
     cd_valid = [row for row in valid if not math.isnan(cd(row))]
-    ld_valid = [row for row in valid if not math.isnan(cd(row)) and abs(cd(row)) > 1e-9]
+    ld_valid = [row for row in valid if not math.isnan(cd(row)) and cd(row) > 1e-9]
     cl_max_row = max(valid, key=cl)
     ld_max_row = max(ld_valid, key=lambda r: cl(r) / cd(r)) if ld_valid else None
     cd_min_row = min(cd_valid, key=cd) if cd_valid else None
@@ -1809,11 +2372,15 @@ def summarize_polar(polar: dict[str, Any]) -> dict[str, Any]:
         if abs(denominator) > 1e-12:
             d_cm_d_cl = (n * sum_xy - sum_x * sum_y) / denominator
             sm_polar = -d_cm_d_cl
+    max_aoa = max(_to_float(row.get("AoA")) for row in valid)
+    cl_max_aoa = _to_float(cl_max_row.get("AoA"))
     result = {
         "ok": True,
         "count": len(valid),
         "cl_max": cl(cl_max_row),
-        "alpha_at_cl_max_deg": _to_float(cl_max_row.get("AoA")),
+        "cl_max_in_scan": cl(cl_max_row),
+        "cl_max_at_scan_boundary": abs(cl_max_aoa - max_aoa) < 1e-6,
+        "alpha_at_cl_max_deg": cl_max_aoa,
         "cl_at_zero_deg": None,
         "cd_min": cd(cd_min_row) if cd_min_row else None,
         "alpha_at_cd_min_deg": _to_float(cd_min_row.get("AoA")) if cd_min_row else None,
@@ -1828,8 +2395,5 @@ def summarize_polar(polar: dict[str, Any]) -> dict[str, Any]:
         if abs(_to_float(row.get("AoA")) - 0.0) < 1e-6:
             result["cl_at_zero_deg"] = cl(row)
             break
-    if cd_min_row is not None and result["cl_at_zero_deg"] is not None:
-        result["cd0_estimate"] = result["cd_min"]
-    else:
-        result["cd0_estimate"] = result["cd_min"]
+    result["cd0_estimate"] = result["cd_min"]
     return result

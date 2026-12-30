@@ -1,0 +1,47 @@
+--- a/src/drivers/GDI/Fl_GDI_Graphics_Driver_font.cxx
++++ b/src/drivers/GDI/Fl_GDI_Graphics_Driver_font.cxx
+@@ -42,8 +42,9 @@
+ #include "Fl_Font.H"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string>
+ #include <FL/fl_string_functions.h>
+ 
+ // This function fills in the FLTK font table with all the fonts that
+ // are found on the X server.  It tries to place the fonts into families
+@@ -98,16 +99,26 @@
+   dstlen = fl_utf8fromwc(n, dstlen, (wchar_t*)lpelf->lfFaceName, (unsigned) l); // convert the string
+   n[dstlen] = 0;
+   for (int i=0; i<FL_FREE_FONT; i++) // skip if one of our built-in fonts
+     if (!strcmp(Fl::get_font_name((Fl_Font)i),n)) {free(n);return 1;}
+-  char buffer[LF_FACESIZE + 1];
+-  strcpy(buffer+1, n);
+-  buffer[0] = ' '; Fl::set_font((Fl_Font)(fl_free_font++), fl_strdup(buffer));
+-  if (lpelf->lfWeight <= 400)
+-    buffer[0] = 'B', Fl::set_font((Fl_Font)(fl_free_font++), fl_strdup(buffer));
+-  buffer[0] = 'I'; Fl::set_font((Fl_Font)(fl_free_font++), fl_strdup(buffer));
+-  if (lpelf->lfWeight <= 400)
+-    buffer[0] = 'P', Fl::set_font((Fl_Font)(fl_free_font++), fl_strdup(buffer));
++  // Font family names can be much longer than LF_FACESIZE once the
++  // system ANSI/Unicode name is converted to UTF-8.  Use a dynamically
++  // sized string instead of writing into a fixed LF_FACESIZE stack
++  // buffer; a long CJK family name used to corrupt the /GS cookie and
++  // terminate the process with 0xC0000409 during startup.
++  std::string buffer(" ");
++  buffer += n;
++  buffer[0] = ' '; Fl::set_font((Fl_Font)(fl_free_font++), fl_strdup(buffer.c_str()));
++  if (lpelf->lfWeight <= 400) {
++    buffer[0] = 'B';
++    Fl::set_font((Fl_Font)(fl_free_font++), fl_strdup(buffer.c_str()));
++  }
++  buffer[0] = 'I';
++  Fl::set_font((Fl_Font)(fl_free_font++), fl_strdup(buffer.c_str()));
++  if (lpelf->lfWeight <= 400) {
++    buffer[0] = 'P';
++    Fl::set_font((Fl_Font)(fl_free_font++), fl_strdup(buffer.c_str()));
++  }
+   free(n);
+   return 1;
+ } /* enumcbw */
+ 

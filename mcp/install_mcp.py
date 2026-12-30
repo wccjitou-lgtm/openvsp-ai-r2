@@ -34,11 +34,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
-import tomllib
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
 from pathlib import Path
 
 INSTALLER_VERSION = "0.1.0"
@@ -54,7 +58,7 @@ TARGETS = ("codex", "claude", "zcode", "kimi", "dsh")
 
 # 常见 OpenVSP 安装位置（探测兜底）
 KNOWN_OPENVSP_ROOTS = (
-    os.environ.get("OPENVSP_ROOT", ""),
+    r"D:\Zcoding\OpenVSP-3.51.3-win64",
     r"C:\OpenVSP-3.51.3-win64",
     r"C:\Program Files\OpenVSP",
     r"C:\Program Files\OpenVSP-3.51.3-win64",
@@ -546,7 +550,7 @@ def merge_toml_config(path: Path, header: str, block_lines, dry_run: bool, targe
         except OSError as exc:
             result.update({"action": "error", "ok": False, "error": "读取失败: %s" % exc})
             return result
-        if text.strip():
+        if text.strip() and tomllib is not None:
             try:
                 tomllib.loads(text)
             except ValueError as exc:
@@ -569,17 +573,18 @@ def merge_toml_config(path: Path, header: str, block_lines, dry_run: bool, targe
         new_text = (base + "\n\n" if base else "") + block
         action = "updated" if original_exists else "created"
     # 写前校验：新内容必须是合法 TOML，且包含目标 section
-    try:
-        parsed = tomllib.loads(new_text)
-    except ValueError as exc:
-        result.update({"action": "error", "ok": False,
-                       "error": "生成的 TOML 校验失败，已放弃写入: %s" % exc})
-        return result
-    servers = parsed.get("mcp_servers") or {}
-    if SERVER_NAME not in servers:
-        result.update({"action": "error", "ok": False,
-                       "error": "生成的 TOML 中未找到 [mcp_servers.%s]，已放弃写入" % SERVER_NAME})
-        return result
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(new_text)
+        except ValueError as exc:
+            result.update({"action": "error", "ok": False,
+                           "error": "生成的 TOML 校验失败，已放弃写入: %s" % exc})
+            return result
+        servers = parsed.get("mcp_servers") or {}
+        if SERVER_NAME not in servers:
+            result.update({"action": "error", "ok": False,
+                           "error": "生成的 TOML 中未找到 [mcp_servers.%s]，已放弃写入" % SERVER_NAME})
+            return result
     if dry_run:
         result.update({"action": "would-" + action, "ok": True})
         return result
@@ -725,15 +730,13 @@ def _run_cli_list(command_list) -> dict:
             "stdout": (proc.stdout or "")[-800:], "stderr": (proc.stderr or "")[-800:]}
 
 
-def _run_cli_shell(command: str) -> dict:
-    """运行 ``claude mcp add ...`` 之类的带引号命令字符串。"""
-    try:
-        proc = subprocess.run(command, shell=True, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
-    return {"ok": proc.returncode == 0, "returncode": proc.returncode,
-            "stdout": (proc.stdout or "")[-800:], "stderr": (proc.stderr or "")[-800:]}
+def _claude_cli_argv(cli: str, python: str, server: Path, env: dict) -> list[str]:
+    """构建无 shell 注入风险的 ``claude mcp add`` 参数列表。"""
+    argv = [cli, "mcp", "add", "--transport", "stdio", "--scope", "user"]
+    for key, value in env.items():
+        argv.extend(["--env", "%s=%s" % (key, value)])
+    argv.extend([SERVER_NAME, "--", str(python), str(server)])
+    return argv
 
 
 def install_codex(ctx, dry_run: bool):
@@ -754,13 +757,17 @@ def install_claude(ctx, dry_run: bool, no_cli: bool = False):
         command = claude_cli_command(ctx["python"], ctx["server"], ctx["env"])
         # 先检查是否已存在同名 server，避免重复 add 报错（幂等）
         listed = _run_cli_list([cli, "mcp", "list"])
-        already = SERVER_NAME in (listed.get("stdout") or "")
+        listed_out = listed.get("stdout") or ""
+        already = bool(re.search(
+            r"(?m)^(?:[*•\-]\s*)?" + re.escape(SERVER_NAME) + r"(?:\s*:|\s|$)",
+            listed_out,
+        ))
         if already:
             result.update({"path": claude_config_path(ctx["home"]), "action": "unchanged",
                            "ok": True, "note": "claude mcp list 已包含 openvsp",
                            "cli_command": command})
             return result
-        proc = _run_cli_shell(command)
+        proc = _run_cli_list(_claude_cli_argv(cli, ctx["python"], ctx["server"], ctx["env"]))
         if proc.get("ok"):
             result.update({"path": claude_config_path(ctx["home"]), "action": "cli-added",
                            "ok": True, "cli_command": command, "cli_output": proc})
@@ -840,19 +847,28 @@ def install_dsh(ctx, dry_run: bool):
     block = render_dsh_block(ctx["python"], ctx["server"], ctx["env"], ctx["workspace"])
     home_dir = dsh_home(ctx["home"])
     if not home_dir.is_dir() and not os.environ.get("DSH_HOME"):
-        # DSH 未安装：只生成独立 patch 文件，不盲目创建 ~/.dsh 目录
-        standalone_result = merge_yaml_patch(path, block, dry_run, "dsh",
-                                             standalone_path=standalone)
-        standalone_result.update({
-            "ok": True, "action": "standalone-only",
+        # DSH 未安装：仅生成独立 patch 文件，绝不盲目创建 ~/.dsh 目录
+        standalone_str = None
+        block_text = "\n".join(block).rstrip("\n") + "\n"
+        if not dry_run:
+            standalone.parent.mkdir(parents=True, exist_ok=True)
+            _write_text_atomic(standalone, block_text)
+            standalone_str = str(standalone)
+        else:
+            standalone_str = str(standalone)
+        return {
+            "target": "dsh",
+            "path": str(path),
+            "ok": True,
+            "action": "would-standalone-only" if dry_run else "standalone-only",
             "format": "yaml",
             "scope": "standalone patch",
-            "note": "未检测到 DSH_HOME（%s 不存在），已生成独立 patch 文件；"
+            "standalone_patch": standalone_str,
+            "note": "未检测到 DSH_HOME（%s 不存在），已仅生成独立 patch 文件（未创建 ~/.dsh）；"
                     "安装 DSH 后可用 dsh web --patch 加载，或设置 DSH_HOME 后重跑 --install"
                     % home_dir,
             "patch_command": "dsh web --patch \"%s\"" % standalone,
-        })
-        return standalone_result
+        }
     result = merge_yaml_patch(path, block, dry_run, "dsh", standalone_path=standalone)
     result.update({"format": "yaml", "scope": "machine-wide (cordis.patch.yml)",
                    "config_hint": "DSH Cordis overlay: $DSH_HOME/cordis.patch.yml"

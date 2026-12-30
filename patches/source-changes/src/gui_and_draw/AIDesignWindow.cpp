@@ -3,18 +3,21 @@
 // Released under the NASA Open Source Agreement (NOSA) version 1.3.
 //
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <shellapi.h>
-#include <winhttp.h>
 #include <wincrypt.h>
 
-#pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "shell32.lib")
 
 #include "AIDesignWindow.h"
+#include "AIForwardPanels.h"
 #include "LocalizationMgr.h"
 
 #include <FL/Fl.H>
@@ -22,17 +25,20 @@
 #include <FL/Fl_Button.H>
 #include <FL/Fl_Choice.H>
 #include <FL/Fl_Check_Button.H>
+#include <FL/Fl_Group.H>
 #include <FL/Fl_Input.H>
 #include <FL/Fl_Input_Choice.H>
 #include <FL/Fl_Multiline_Input.H>
 #include <FL/Fl_Native_File_Chooser.H>
 #include <FL/Fl_Output.H>
+#include <FL/Fl_Tabs.H>
 #include <FL/Fl_Text_Display.H>
 #include <FL/Fl_Return_Button.H>
 #include <FL/fl_ask.H>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
@@ -41,6 +47,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -61,11 +68,11 @@ const ProviderPreset kProviders[] =
       "deepseek-flash,deepseek-v4-pro" },
     { "GLM (智谱)", "glm", "https://open.bigmodel.cn/api/paas/v4", "glm-5.3",
       "glm-5.3,glm-5.3-flash,glm-5.3-flashx,glm-5.2" },
-    { "Kimi (月之暗面)", "kimi", "https://api.moonshot.cn/v1", "kimi-k3.1-pro",
+    { "Kimi (月之暗面)", "kimi", "https://api.kimi.com/coding/v1", "kimi-k3.1-pro",
       "kimi-k3.1-pro,kimi-k3.1-pro-highspeed,kimi-k3,kimi-k2.7-code,kimi-k2.6" },
     { "GPT (OpenAI)", "openai", "https://api.openai.com/v1", "gpt-6-astra",
       "gpt-6-astra,gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna" },
-    { "自定义 / Custom", "custom", "", "", "" },
+    { "自定义 · Custom", "custom", "", "", "" },
 };
 
 const int kProviderCount = static_cast<int>( sizeof( kProviders ) / sizeof( kProviders[0] ) );
@@ -99,7 +106,7 @@ std::vector<std::string> ProviderBaseUrls( int provider_index )
     std::vector<std::string> urls;
     if ( id == "glm" )
     {
-        urls.push_back( "https://open.bigmodel.cn/api/paas/v4/" );
+        urls.push_back( "https://open.bigmodel.cn/api/paas/v4" );
     }
     else if ( id == "kimi" )
     {
@@ -143,6 +150,62 @@ std::vector<std::string> ProviderBaseLabels( int provider_index )
         labels.push_back( prefix + MenuSafeUrl( urls[i] ) );
     }
     return labels;
+}
+
+void AddModelMenuItem( Fl_Input_Choice* choice, const std::string& model_id )
+{
+    if ( !choice || model_id.empty() )
+    {
+        return;
+    }
+    Fl_Menu_Button* mb = choice->menubutton();
+    if ( mb )
+    {
+        const int pos = ( mb->size() > 0 ) ? ( mb->size() - 1 ) : 0;
+        const int idx = mb->insert( pos, "model", 0, nullptr, nullptr, 0 );
+        if ( idx >= 0 )
+        {
+            mb->replace( idx, model_id.c_str() );
+            return;
+        }
+    }
+    std::string escaped;
+    escaped.reserve( model_id.size() + 8 );
+    for ( char c : model_id )
+    {
+        if ( c == '/' || c == '\\' || c == '&' || c == '_' )
+        {
+            escaped.push_back( '\\' );
+        }
+        escaped.push_back( c );
+    }
+    choice->add( escaped.c_str() );
+}
+
+void WipeString( std::string& s )
+{
+    if ( !s.empty() )
+    {
+        SecureZeroMemory( &s[0], s.size() );
+        s.clear();
+    }
+}
+
+void WipeWString( std::wstring& s )
+{
+    if ( !s.empty() )
+    {
+        SecureZeroMemory( &s[0], s.size() * sizeof( wchar_t ) );
+        s.clear();
+    }
+}
+
+std::string StripLineBreaks( std::string value )
+{
+    value.erase( std::remove_if( value.begin(), value.end(),
+                                 []( char c ) { return c == '\r' || c == '\n'; } ),
+                 value.end() );
+    return value;
 }
 
 AIDesignWindow* g_AIDesignWindow = nullptr;
@@ -228,6 +291,23 @@ bool IsStorePythonAliasPath( const std::string& path )
            != std::string::npos;
 }
 
+bool IsLoopbackModelUrl( std::string url )
+{
+    std::transform( url.begin(), url.end(), url.begin(),
+                    []( unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+    if ( url.compare( 0, 7, "http://" ) == 0 ) url.erase( 0, 7 );
+    else if ( url.compare( 0, 8, "https://" ) == 0 ) url.erase( 0, 8 );
+    const std::string authority = url.substr( 0, url.find_first_of( "/?#" ) );
+    const size_t port = authority.find( ':', authority.compare( 0, 5, "[::1]" ) == 0 ? 5 : 0 );
+    if ( port != std::string::npos && ( port + 1 == authority.size() ||
+         authority.find_first_not_of( "0123456789", port + 1 ) != std::string::npos ) )
+    {
+        return false;
+    }
+    const std::string host = authority.substr( 0, port );
+    return host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+}
+
 bool IsUsablePythonPath( const std::string& path )
 {
     if ( path.empty() || !FileExists( path ) )
@@ -244,21 +324,8 @@ bool IsUsablePythonPath( const std::string& path )
     {
         return false;
     }
-    if ( attr & FILE_ATTRIBUTE_REPARSE_POINT )
-    {
-        return false;
-    }
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    if ( !GetFileAttributesExW( wide.c_str(), GetFileExInfoStandard, &data ) )
-    {
-        return false;
-    }
-    const ULONGLONG size = ( static_cast<ULONGLONG>( data.nFileSizeHigh ) << 32 )
-                         | data.nFileSizeLow;
-    if ( size == 0 )
-    {
-        return false;
-    }
+    // Follow legitimate symlink/junction shims (e.g. scoop/pyenv/conda) and verify
+    // the resolved target is a readable, non-empty executable outside WindowsApps.
     HANDLE handle = CreateFileW( wide.c_str(), GENERIC_READ,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr );
@@ -266,8 +333,19 @@ bool IsUsablePythonPath( const std::string& path )
     {
         return false;
     }
+    LARGE_INTEGER file_size{};
+    const bool size_ok = GetFileSizeEx( handle, &file_size ) && file_size.QuadPart > 0;
+    bool target_is_store = false;
+    wchar_t final_path[1024] = {};
+    const DWORD final_len = GetFinalPathNameByHandleW(
+        handle, final_path, static_cast<DWORD>( sizeof( final_path ) / sizeof( final_path[0] ) ),
+        FILE_NAME_NORMALIZED );
+    if ( final_len > 0 && final_len < sizeof( final_path ) / sizeof( final_path[0] ) )
+    {
+        target_is_store = IsStorePythonAliasPath( Narrow( std::wstring( final_path, final_len ) ) );
+    }
     CloseHandle( handle );
-    return true;
+    return size_ok && !target_is_store;
 }
 
 std::string g_PythonSource;
@@ -300,13 +378,96 @@ struct CaptureResult
 {
     bool started = false;
     bool timed_out = false;
+    bool canceled = false;
     DWORD exit_code = 1;
     std::string output;
     std::string error;
 };
 
-CaptureResult RunCapture( const std::string& command, const std::string& work_dir,
-                          DWORD timeout_ms )
+std::vector<wchar_t> BuildChildEnvironmentBlock(
+    const std::vector<std::pair<std::wstring, std::wstring>>& overrides,
+    const std::vector<std::wstring>& unset_keys = std::vector<std::wstring>() )
+{
+    std::vector<std::pair<std::wstring, std::wstring>> entries;
+    LPWCH raw = GetEnvironmentStringsW();
+    if ( raw )
+    {
+        const wchar_t* cur = raw;
+        while ( *cur != L'\0' )
+        {
+            const size_t len = std::wcslen( cur );
+            if ( len > 0 )
+            {
+                // Windows 隐藏驱动器工作目录项形如 "=D:=D:\path"，从下标 1 起查找分隔 '='
+                const wchar_t* eq = std::wcschr( cur + 1, L'=' );
+                if ( eq )
+                {
+                    entries.emplace_back( std::wstring( cur, static_cast<size_t>( eq - cur ) ),
+                                          std::wstring( eq + 1 ) );
+                }
+            }
+            cur += len + 1;
+        }
+        FreeEnvironmentStringsW( raw );
+    }
+
+    for ( const std::wstring& rm : unset_keys )
+    {
+        entries.erase(
+            std::remove_if( entries.begin(), entries.end(),
+                            [&rm]( const std::pair<std::wstring, std::wstring>& item )
+                            {
+                                return _wcsicmp( item.first.c_str(), rm.c_str() ) == 0;
+                            } ),
+            entries.end() );
+    }
+
+    for ( const auto& kv : overrides )
+    {
+        bool replaced = false;
+        for ( auto& item : entries )
+        {
+            if ( _wcsicmp( item.first.c_str(), kv.first.c_str() ) == 0 )
+            {
+                item.second = kv.second;
+                replaced = true;
+                break;
+            }
+        }
+        if ( !replaced )
+        {
+            entries.push_back( kv );
+        }
+    }
+
+    std::sort( entries.begin(), entries.end(),
+               []( const std::pair<std::wstring, std::wstring>& a,
+                   const std::pair<std::wstring, std::wstring>& b )
+               {
+                   return _wcsicmp( a.first.c_str(), b.first.c_str() ) < 0;
+               } );
+
+    std::vector<wchar_t> block;
+    for ( auto& item : entries )
+    {
+        block.insert( block.end(), item.first.begin(), item.first.end() );
+        block.push_back( L'=' );
+        block.insert( block.end(), item.second.begin(), item.second.end() );
+        block.push_back( L'\0' );
+        WipeWString( item.second );
+    }
+    if ( block.empty() )
+    {
+        block.push_back( L'\0' );
+    }
+    block.push_back( L'\0' );
+    return block;
+}
+
+CaptureResult RunCapture( const std::string& exe_path, const std::string& command,
+                          const std::string& work_dir, DWORD timeout_ms,
+                          const std::string& stdin_data = std::string(),
+                          const std::atomic<bool>* cancel_flag = nullptr )
 {
     CaptureResult result;
     SECURITY_ATTRIBUTES attributes;
@@ -321,41 +482,169 @@ CaptureResult RunCapture( const std::string& command, const std::string& work_di
         return result;
     }
     SetHandleInformation( read_pipe, HANDLE_FLAG_INHERIT, 0 );
-    STARTUPINFOW startup;
-    std::memset( &startup, 0, sizeof( startup ) );
-    startup.cb = sizeof( startup );
-    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE;
-    startup.hStdOutput = write_pipe;
-    startup.hStdError = write_pipe;
-    startup.hStdInput = GetStdHandle( STD_INPUT_HANDLE );
-    PROCESS_INFORMATION process;
-    std::memset( &process, 0, sizeof( process ) );
-    std::wstring command_line = Widen( command );
-    std::vector<wchar_t> buffer( command_line.begin(), command_line.end() );
-    buffer.push_back( L'\0' );
-    const std::wstring cwd = Widen( work_dir );
-    if ( !CreateProcessW( nullptr, buffer.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                          nullptr, cwd.empty() ? nullptr : cwd.c_str(),
-                          &startup, &process ) )
+
+    HANDLE stdin_read = nullptr;
+    HANDLE stdin_write = nullptr;
+    if ( !CreatePipe( &stdin_read, &stdin_write, &attributes, 0 ) )
     {
-        result.error = "CreateProcess failed: " + std::to_string( GetLastError() );
+        result.error = "CreatePipe(stdin) failed: " + std::to_string( GetLastError() );
         CloseHandle( read_pipe );
         CloseHandle( write_pipe );
         return result;
     }
-    result.started = true;
+    SetHandleInformation( stdin_write, HANDLE_FLAG_INHERIT, 0 );
+
+    HANDLE job = CreateJobObjectW( nullptr, nullptr );
+    if ( job )
+    {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject( job, JobObjectExtendedLimitInformation, &jeli, sizeof( jeli ) );
+    }
+
+    STARTUPINFOEXW startup_ex;
+    std::memset( &startup_ex, 0, sizeof( startup_ex ) );
+    startup_ex.StartupInfo.cb = sizeof( STARTUPINFOEXW );
+    startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup_ex.StartupInfo.hStdOutput = write_pipe;
+    startup_ex.StartupInfo.hStdError = write_pipe;
+    startup_ex.StartupInfo.hStdInput = stdin_read;
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList( nullptr, 1, 0, &attr_size );
+    std::vector<unsigned char> attr_buf( attr_size > 0 ? attr_size : 1, 0 );
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>( attr_buf.data() );
+    bool attr_initialized = false;
+    bool job_bound_in_attr = false;
+    if ( job && attr_size > 0
+         && InitializeProcThreadAttributeList( attr_list, 1, 0, &attr_size ) )
+    {
+        attr_initialized = true;
+        if ( UpdateProcThreadAttribute( attr_list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                        &job, sizeof( HANDLE ), nullptr, nullptr ) )
+        {
+            startup_ex.lpAttributeList = attr_list;
+            job_bound_in_attr = true;
+        }
+    }
+
+    PROCESS_INFORMATION process;
+    std::memset( &process, 0, sizeof( process ) );
+    const std::wstring wide_exe = Widen( exe_path );
+    std::wstring command_line = Widen( command );
+    std::vector<wchar_t> buffer( command_line.begin(), command_line.end() );
+    buffer.push_back( L'\0' );
+    const std::wstring cwd = Widen( work_dir );
+
+    // Do not inherit API key env vars into RPC or probe helper processes.
+    std::vector<wchar_t> env_block = BuildChildEnvironmentBlock(
+        {
+            { L"PYTHONIOENCODING", L"utf-8" },
+            { L"PYTHONUTF8", L"1" },
+        },
+        { L"OPENVSP_AI_API_KEY" } );
+
+    DWORD create_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    if ( job_bound_in_attr )
+    {
+        create_flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
+    else
+    {
+        startup_ex.StartupInfo.cb = sizeof( STARTUPINFOW );
+    }
+
+    const BOOL started = CreateProcessW(
+        wide_exe.empty() ? nullptr : wide_exe.c_str(),
+        buffer.data(), nullptr, nullptr, TRUE,
+        create_flags,
+        env_block.data(),
+        cwd.empty() ? nullptr : cwd.c_str(),
+        &startup_ex.StartupInfo, &process );
+    if ( !env_block.empty() )
+    {
+        SecureZeroMemory( env_block.data(), env_block.size() * sizeof( wchar_t ) );
+    }
+    if ( attr_initialized )
+    {
+        DeleteProcThreadAttributeList( attr_list );
+    }
     CloseHandle( write_pipe );
+    CloseHandle( stdin_read );
+
+    if ( !started )
+    {
+        result.error = "CreateProcess failed: " + std::to_string( GetLastError() );
+        if ( job ) CloseHandle( job );
+        CloseHandle( read_pipe );
+        CloseHandle( stdin_write );
+        return result;
+    }
+    if ( job && !job_bound_in_attr )
+    {
+        if ( !AssignProcessToJobObject( job, process.hProcess ) )
+        {
+            CloseHandle( job );
+            job = nullptr;
+        }
+    }
+    result.started = true;
     CloseHandle( process.hThread );
-    const DWORD start = GetTickCount();
-    bool canceled = false;
+
+    std::atomic<bool> stop_write{ false };
+    std::thread stdin_writer;
+    if ( !stdin_data.empty() )
+    {
+        try
+        {
+            stdin_writer = std::thread( [stdin_write, &stdin_data, &stop_write]()
+            {
+                size_t total = 0;
+                const size_t size = stdin_data.size();
+                while ( total < size && !stop_write.load() )
+                {
+                    const DWORD chunk = static_cast<DWORD>( std::min<size_t>( 4096, size - total ) );
+                    DWORD written = 0;
+                    if ( !WriteFile( stdin_write, stdin_data.data() + total, chunk, &written, nullptr )
+                         || written == 0 )
+                    {
+                        break;
+                    }
+                    total += written;
+                }
+                CloseHandle( stdin_write );
+            } );
+        }
+        catch ( const std::exception& e )
+        {
+            result.error = std::string( "Failed to start stdin writer: " ) + e.what();
+            if ( job ) TerminateJobObject( job, 1 );
+            else TerminateProcess( process.hProcess, 1 );
+            WaitForSingleObject( process.hProcess, 2000 );
+            CloseHandle( stdin_write );
+            CloseHandle( read_pipe );
+            CloseHandle( process.hProcess );
+            if ( job ) CloseHandle( job );
+            result.started = false;
+            return result;
+        }
+    }
+    else
+    {
+        CloseHandle( stdin_write );
+    }
+
+    const ULONGLONG start = GetTickCount64();
     while ( true )
     {
+        bool had_data = false;
         DWORD available = 0;
         if ( PeekNamedPipe( read_pipe, nullptr, 0, nullptr, &available, nullptr ) )
         {
             while ( available > 0 )
             {
+                had_data = true;
                 char chunk[4096];
                 DWORD to_read = available > sizeof( chunk ) ? sizeof( chunk ) : available;
                 DWORD got = 0;
@@ -367,20 +656,34 @@ CaptureResult RunCapture( const std::string& command, const std::string& work_di
                 available -= got;
             }
         }
-        const DWORD wait = WaitForSingleObject( process.hProcess, 0 );
+        if ( cancel_flag && cancel_flag->load() )
+        {
+            stop_write.store( true );
+            if ( job ) TerminateJobObject( job, 1 );
+            else TerminateProcess( process.hProcess, 1 );
+            WaitForSingleObject( process.hProcess, 2000 );
+            result.canceled = true;
+            break;
+        }
+        const DWORD wait = WaitForSingleObject( process.hProcess, had_data ? 0 : 50 );
         if ( wait == WAIT_OBJECT_0 )
         {
             break;
         }
-        if ( GetTickCount() - start > timeout_ms )
+        if ( GetTickCount64() - start > timeout_ms )
         {
-            TerminateProcess( process.hProcess, 1 );
+            stop_write.store( true );
+            if ( job ) TerminateJobObject( job, 1 );
+            else TerminateProcess( process.hProcess, 1 );
             WaitForSingleObject( process.hProcess, 2000 );
             result.timed_out = true;
-            canceled = true;
             break;
         }
-        Sleep( 20 );
+    }
+    stop_write.store( true );
+    if ( stdin_writer.joinable() )
+    {
+        stdin_writer.join();
     }
     // Drain anything still buffered.
     DWORD available = 0;
@@ -397,42 +700,22 @@ CaptureResult RunCapture( const std::string& command, const std::string& work_di
         available -= got;
     }
     DWORD code = 1;
-    GetExitCodeProcess( process.hProcess, &code );
+    if ( !GetExitCodeProcess( process.hProcess, &code ) )
+    {
+        code = 1;
+    }
     result.exit_code = code;
     CloseHandle( read_pipe );
     CloseHandle( process.hProcess );
-    (void)canceled;
+    if ( job ) CloseHandle( job );
     return result;
 }
 
-std::string ProbePython( const std::string& python, const std::string& ai_dir )
+std::string ProbePython( const std::string& python, const std::string& agent,
+                         const std::string& ai_dir )
 {
-    wchar_t temp_dir[MAX_PATH] = { 0 };
-    if ( GetTempPathW( MAX_PATH, temp_dir ) == 0 )
-    {
-        return "无法获取临时目录，不能执行 Python 自检。";
-    }
-    const std::string probe_path = JoinPath( Narrow( temp_dir ),
-        "openvsp_ai_probe_" + std::to_string( GetCurrentProcessId() ) + ".py" );
-    std::ofstream probe( Widen( probe_path ), std::ios::binary );
-    if ( !probe )
-    {
-        return "无法写入 Python 自检脚本。";
-    }
-    const char* script =
-        "import sys, importlib.util, json\n"
-        "mods = ['numpy', 'docx', 'matplotlib', 'pypdf', 'openpyxl', 'six']\n"
-        "missing = [m for m in mods if importlib.util.find_spec(m) is None]\n"
-        "print('PROBE_VERSION=' + '.'.join(map(str, sys.version_info[:3])))\n"
-        "print('PROBE_EXECUTABLE=' + sys.executable)\n"
-        "print('PROBE_MISSING=' + ','.join(missing))\n"
-        "print('PROBE_VSP_API=' + ('1' if importlib.util.find_spec('openvsp') is not None else '0'))\n";
-    probe.write( script, static_cast<std::streamsize>( std::strlen( script ) ) );
-    probe.close();
-
-    const std::string command = "\"" + python + "\" \"" + probe_path + "\"";
-    CaptureResult captured = RunCapture( command, ai_dir, 8000 );
-    DeleteFileW( Widen( probe_path ).c_str() );
+    const std::string command = "\"" + python + "\" \"" + agent + "\" --probe";
+    CaptureResult captured = RunCapture( python, command, ai_dir, 8000 );
     if ( !captured.started )
     {
         return "无法启动 Python 自检：" + captured.error;
@@ -561,7 +844,8 @@ std::string BaseName( const std::string& path )
 std::string ExtensionLower( const std::string& path )
 {
     const size_t dot = path.find_last_of( '.' );
-    if ( dot == std::string::npos )
+    const size_t slash = path.find_last_of( "\\/" );
+    if ( dot == std::string::npos || ( slash != std::string::npos && dot < slash ) )
     {
         return std::string();
     }
@@ -576,7 +860,8 @@ bool IsSupportedAttachment( const std::string& path )
     const std::string extension = ExtensionLower( path );
     return extension == ".docx" || extension == ".pdf" || extension == ".xlsx"
         || extension == ".xls" || extension == ".txt" || extension == ".md"
-        || extension == ".csv" || extension == ".json" || extension == ".log";
+        || extension == ".csv" || extension == ".json" || extension == ".log"
+        || extension == ".dat" || extension == ".af";
 }
 
 std::vector<std::string> SplitComma( const std::string& value )
@@ -677,10 +962,18 @@ std::string ProtectSecret( const std::string& plain )
     return std::string();
 }
 
-std::string UnprotectSecret( const std::string& stored )
+std::string UnprotectSecret( const std::string& stored, bool* out_plaintext_legacy = nullptr )
 {
+    if ( out_plaintext_legacy )
+    {
+        *out_plaintext_legacy = false;
+    }
     if ( stored.rfind( "dpapi:", 0 ) != 0 )
     {
+        if ( out_plaintext_legacy && !stored.empty() )
+        {
+            *out_plaintext_legacy = true;
+        }
         return stored;
     }
     const std::vector<unsigned char> bytes = Base64Decode( stored.substr( 6 ) );
@@ -698,6 +991,10 @@ std::string UnprotectSecret( const std::string& stored )
                              CRYPTPROTECT_UI_FORBIDDEN, &output ) )
     {
         plain.assign( reinterpret_cast<char*>( output.pbData ), output.cbData );
+        if ( output.pbData && output.cbData > 0 )
+        {
+            SecureZeroMemory( output.pbData, output.cbData );
+        }
         LocalFree( output.pbData );
     }
     return plain;
@@ -733,36 +1030,169 @@ std::string JsonEscape( const std::string& value )
     return out;
 }
 
-std::string ExtractJsonString( const std::string& json, const std::string& key )
+// 顶层 JSON 对象键查找：跳过嵌套 {...} / [...] 与字符串内部，防止 log_tail / attachments 中的同名键劫持解析
+size_t FindTopLevelJsonValuePos( const std::string& json, const std::string& key )
 {
-    const std::string pattern = "\"" + key + "\"";
-    size_t pos = json.find( pattern );
-    if ( pos == std::string::npos )
-    {
-        return std::string();
-    }
-    pos += pattern.size();
+    size_t pos = 0;
     while ( pos < json.size() && ( json[pos] == ' ' || json[pos] == '\t' ||
                                    json[pos] == '\r' || json[pos] == '\n' ) )
     {
         ++pos;
     }
-    if ( pos >= json.size() || json[pos] != ':' )
+    if ( pos >= json.size() || json[pos] != '{' )
     {
-        return std::string();
+        return std::string::npos;
     }
-    ++pos;
-    while ( pos < json.size() && ( json[pos] == ' ' || json[pos] == '\t' ||
-                                   json[pos] == '\r' || json[pos] == '\n' ) )
+    int depth = 0;
+    bool in_str = false;
+    bool esc = false;
+    for ( size_t i = pos; i < json.size(); ++i )
     {
-        ++pos;
+        const char c = json[i];
+        if ( in_str )
+        {
+            if ( esc )
+            {
+                esc = false;
+            }
+            else if ( c == '\\' )
+            {
+                esc = true;
+            }
+            else if ( c == '"' )
+            {
+                in_str = false;
+            }
+            continue;
+        }
+        if ( c == '{' || c == '[' )
+        {
+            ++depth;
+            continue;
+        }
+        if ( c == '}' || c == ']' )
+        {
+            --depth;
+            if ( depth <= 0 )
+            {
+                break;
+            }
+            continue;
+        }
+        if ( c == '"' )
+        {
+            if ( depth == 1 )
+            {
+                size_t j = i + 1;
+                std::string k;
+                bool kesc = false;
+                for ( ; j < json.size(); ++j )
+                {
+                    const char kc = json[j];
+                    if ( kesc )
+                    {
+                        k.push_back( kc );
+                        kesc = false;
+                    }
+                    else if ( kc == '\\' )
+                    {
+                        kesc = true;
+                    }
+                    else if ( kc == '"' )
+                    {
+                        break;
+                    }
+                    else
+                    {
+                        k.push_back( kc );
+                    }
+                }
+                if ( j >= json.size() )
+                {
+                    break;
+                }
+                size_t after = j + 1;
+                while ( after < json.size() &&
+                        ( json[after] == ' ' || json[after] == '\t' ||
+                          json[after] == '\r' || json[after] == '\n' ) )
+                {
+                    ++after;
+                }
+                if ( after < json.size() && json[after] == ':' )
+                {
+                    ++after;
+                    while ( after < json.size() &&
+                            ( json[after] == ' ' || json[after] == '\t' ||
+                              json[after] == '\r' || json[after] == '\n' ) )
+                    {
+                        ++after;
+                    }
+                    if ( k == key )
+                    {
+                        return after;
+                    }
+                }
+                i = j;
+                continue;
+            }
+            in_str = true;
+            esc = false;
+        }
     }
+    return std::string::npos;
+}
+
+bool ParseHex4( const char* p, unsigned int& out )
+{
+    unsigned int value = 0;
+    for ( int i = 0; i < 4; ++i )
+    {
+        const unsigned char c = static_cast<unsigned char>( p[i] );
+        unsigned int digit = 0;
+        if ( c >= '0' && c <= '9' ) digit = c - '0';
+        else if ( c >= 'a' && c <= 'f' ) digit = 10 + ( c - 'a' );
+        else if ( c >= 'A' && c <= 'F' ) digit = 10 + ( c - 'A' );
+        else return false;
+        value = ( value << 4 ) | digit;
+    }
+    out = value;
+    return true;
+}
+
+void AppendUtf8Codepoint( std::string& out, unsigned int code )
+{
+    if ( code < 0x80 )
+    {
+        out.push_back( static_cast<char>( code ) );
+    }
+    else if ( code < 0x800 )
+    {
+        out.push_back( static_cast<char>( 0xC0 | ( code >> 6 ) ) );
+        out.push_back( static_cast<char>( 0x80 | ( code & 0x3F ) ) );
+    }
+    else if ( code < 0x10000 )
+    {
+        out.push_back( static_cast<char>( 0xE0 | ( code >> 12 ) ) );
+        out.push_back( static_cast<char>( 0x80 | ( ( code >> 6 ) & 0x3F ) ) );
+        out.push_back( static_cast<char>( 0x80 | ( code & 0x3F ) ) );
+    }
+    else if ( code <= 0x10FFFF )
+    {
+        out.push_back( static_cast<char>( 0xF0 | ( code >> 18 ) ) );
+        out.push_back( static_cast<char>( 0x80 | ( ( code >> 12 ) & 0x3F ) ) );
+        out.push_back( static_cast<char>( 0x80 | ( ( code >> 6 ) & 0x3F ) ) );
+        out.push_back( static_cast<char>( 0x80 | ( code & 0x3F ) ) );
+    }
+}
+
+bool ParseJsonStringAt( const std::string& json, size_t& pos, std::string& result )
+{
+    result.clear();
     if ( pos >= json.size() || json[pos] != '"' )
     {
-        return std::string();
+        return false;
     }
     ++pos;
-    std::string result;
     bool escaped = false;
     for ( ; pos < json.size(); ++pos )
     {
@@ -774,6 +1204,47 @@ std::string ExtractJsonString( const std::string& json, const std::string& key )
             case 'n': result.push_back( '\n' ); break;
             case 'r': result.push_back( '\r' ); break;
             case 't': result.push_back( '\t' ); break;
+            case 'b': result.push_back( '\b' ); break;
+            case 'f': result.push_back( '\f' ); break;
+            case '"': result.push_back( '"' ); break;
+            case '\\': result.push_back( '\\' ); break;
+            case '/': result.push_back( '/' ); break;
+            case 'u':
+                if ( pos + 4 < json.size() )
+                {
+                    unsigned int code = 0;
+                    if ( ParseHex4( json.c_str() + pos + 1, code ) )
+                    {
+                        pos += 4;
+                        if ( code >= 0xD800 && code <= 0xDBFF )
+                        {
+                            // UTF-16 high surrogate: consume matching low surrogate if present.
+                            if ( pos + 6 < json.size() && json[pos + 1] == '\\' && json[pos + 2] == 'u' )
+                            {
+                                unsigned int low = 0;
+                                if ( ParseHex4( json.c_str() + pos + 3, low ) && low >= 0xDC00 && low <= 0xDFFF )
+                                {
+                                    code = 0x10000u + ( ( ( code - 0xD800u ) << 10 ) | ( low - 0xDC00u ) );
+                                    pos += 6;
+                                }
+                                else
+                                {
+                                    code = 0xFFFDu;
+                                }
+                            }
+                            else
+                            {
+                                code = 0xFFFDu;
+                            }
+                        }
+                        else if ( code >= 0xDC00 && code <= 0xDFFF )
+                        {
+                            code = 0xFFFDu;
+                        }
+                        AppendUtf8Codepoint( result, code );
+                    }
+                }
+                break;
             default: result.push_back( c ); break;
             }
             escaped = false;
@@ -784,45 +1255,45 @@ std::string ExtractJsonString( const std::string& json, const std::string& key )
         }
         else if ( c == '"' )
         {
-            return result;
+            ++pos;
+            return true;
         }
         else
         {
             result.push_back( c );
         }
     }
-    return std::string();
+    return false;
+}
+
+bool IsJsonDelim( char c )
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == '}' || c == ']';
+}
+
+std::string ExtractJsonString( const std::string& json, const std::string& key )
+{
+    size_t pos = FindTopLevelJsonValuePos( json, key );
+    if ( pos == std::string::npos || pos >= json.size() || json[pos] != '"' )
+    {
+        return std::string();
+    }
+    std::string result;
+    return ParseJsonStringAt( json, pos, result ) ? result : std::string();
 }
 
 std::string ExtractJsonBool( const std::string& json, const std::string& key )
 {
-    const std::string pattern = "\"" + key + "\"";
-    size_t pos = json.find( pattern );
+    size_t pos = FindTopLevelJsonValuePos( json, key );
     if ( pos == std::string::npos )
     {
         return std::string();
     }
-    pos += pattern.size();
-    while ( pos < json.size() && ( json[pos] == ' ' || json[pos] == '\t' ||
-                                   json[pos] == '\r' || json[pos] == '\n' ) )
-    {
-        ++pos;
-    }
-    if ( pos >= json.size() || json[pos] != ':' )
-    {
-        return std::string();
-    }
-    ++pos;
-    while ( pos < json.size() && ( json[pos] == ' ' || json[pos] == '\t' ||
-                                   json[pos] == '\r' || json[pos] == '\n' ) )
-    {
-        ++pos;
-    }
-    if ( json.compare( pos, 4, "true" ) == 0 )
+    if ( json.compare( pos, 4, "true" ) == 0 && ( pos + 4 >= json.size() || IsJsonDelim( json[pos + 4] ) ) )
     {
         return "true";
     }
-    if ( json.compare( pos, 5, "false" ) == 0 )
+    if ( json.compare( pos, 5, "false" ) == 0 && ( pos + 5 >= json.size() || IsJsonDelim( json[pos + 5] ) ) )
     {
         return "false";
     }
@@ -835,47 +1306,98 @@ std::string ExtractJsonBool( const std::string& json, const std::string& key )
 
 std::vector<std::string> ExtractModelIds( const std::string& body )
 {
+    // Proper structural JSON walk: skips string values and deeply nested objects
+    // (e.g. description containing "\"id\":\"x\"" or permission[].id).
     std::vector<std::string> ids;
-    size_t pos = 0;
-    while ( ( pos = body.find( "\"id\"", pos ) ) != std::string::npos )
+    struct Frame
     {
-        pos += 4;
-        while ( pos < body.size() &&
-                ( body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' ||
-                  body[pos] == '\n' ) )
+        char type;       // '{' or '['
+        bool expect_key; // meaningful when type == '{'
+        bool next_is_id; // true right after reading key "id" and ':'
+    };
+    std::vector<Frame> stack;
+    size_t pos = 0;
+    while ( pos < body.size() )
+    {
+        const char c = body[pos];
+        if ( c == ' ' || c == '\t' || c == '\r' || c == '\n' )
         {
             ++pos;
-        }
-        if ( pos >= body.size() || body[pos] != ':' )
-        {
             continue;
         }
-        ++pos;
-        while ( pos < body.size() &&
-                ( body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' ||
-                  body[pos] == '\n' ) )
+        if ( c == '{' )
         {
+            if ( !stack.empty() && stack.back().type == '{' ) stack.back().next_is_id = false;
+            stack.push_back( { '{', true, false } );
             ++pos;
-        }
-        if ( pos >= body.size() || body[pos] != '"' )
-        {
             continue;
         }
-        ++pos;
-        std::string id;
-        while ( pos < body.size() && body[pos] != '"' )
+        if ( c == '[' )
         {
-            if ( body[pos] == '\\' && pos + 1 < body.size() )
+            if ( !stack.empty() && stack.back().type == '{' ) stack.back().next_is_id = false;
+            stack.push_back( { '[', false, false } );
+            ++pos;
+            continue;
+        }
+        if ( c == '}' || c == ']' )
+        {
+            if ( !stack.empty() ) stack.pop_back();
+            ++pos;
+            continue;
+        }
+        if ( c == ',' )
+        {
+            if ( !stack.empty() && stack.back().type == '{' )
             {
-                ++pos;
+                stack.back().expect_key = true;
+                stack.back().next_is_id = false;
             }
-            id.push_back( body[pos] );
             ++pos;
+            continue;
         }
-        id = Trim( id );
-        if ( !id.empty() )
+        if ( c == ':' )
         {
-            ids.push_back( id );
+            if ( !stack.empty() && stack.back().type == '{' )
+            {
+                stack.back().expect_key = false;
+            }
+            ++pos;
+            continue;
+        }
+        if ( c == '"' )
+        {
+            std::string str;
+            if ( !ParseJsonStringAt( body, pos, str ) )
+            {
+                break;
+            }
+            if ( !stack.empty() && stack.back().type == '{' )
+            {
+                if ( stack.back().expect_key )
+                {
+                    // Accept "id" only on top-level model objects inside [ { "id": ... } ]
+                    // or { "data": [ { "id": ... } ] } / { "models": [ { "id": ... } ] }.
+                    const bool is_model_obj =
+                        ( stack.size() == 2 && stack[0].type == '[' ) ||
+                        ( stack.size() == 3 && stack[0].type == '{' && stack[1].type == '[' );
+                    stack.back().next_is_id = ( is_model_obj && str == "id" );
+                    stack.back().expect_key = false;
+                }
+                else if ( stack.back().next_is_id )
+                {
+                    const std::string id = Trim( str );
+                    if ( !id.empty() )
+                    {
+                        ids.push_back( id );
+                    }
+                    stack.back().next_is_id = false;
+                }
+            }
+            continue;
+        }
+        if ( !stack.empty() && stack.back().type == '{' )
+        {
+            stack.back().next_is_id = false;
         }
         ++pos;
     }
@@ -910,132 +1432,56 @@ std::string DocumentsDir()
     return JoinPath( base, "Documents" );
 }
 
-bool HttpGetText( const std::string& url, const std::string& bearer_token,
-                  std::string& body, std::string& error )
+bool RunProviderRpc( const std::string& python, const std::string& agent,
+                     const std::string& ai_dir, std::string& request_json,
+                     DWORD timeout_ms, std::string& response_body, std::string& error,
+                     const std::atomic<bool>* cancel_flag = nullptr )
 {
-    body.clear();
+    response_body.clear();
     error.clear();
-
-    const std::wstring wide_url = Widen( url );
-    URL_COMPONENTS components;
-    std::memset( &components, 0, sizeof( components ) );
-    components.dwStructSize = sizeof( components );
-    components.dwSchemeLength = static_cast<DWORD>( -1 );
-    components.dwHostNameLength = static_cast<DWORD>( -1 );
-    components.dwUrlPathLength = static_cast<DWORD>( -1 );
-    components.dwExtraInfoLength = static_cast<DWORD>( -1 );
-
-    if ( !WinHttpCrackUrl( wide_url.c_str(), 0, 0, &components ) )
+    if ( python.empty() || !FileExists( python ) )
     {
-        error = "请求地址格式无效，请填写完整 URL（含 https://）。";
+        WipeString( request_json );
+        error = "未找到可用的内置 Python 运行时（ai\\python\\python.exe）。";
         return false;
     }
-
-    const std::wstring host( components.lpszHostName, components.dwHostNameLength );
-    std::wstring path( components.lpszUrlPath, components.dwUrlPathLength );
-    if ( components.lpszExtraInfo && components.dwExtraInfoLength > 0 )
+    if ( agent.empty() || !FileExists( agent ) )
     {
-        path.append( components.lpszExtraInfo, components.dwExtraInfoLength );
-    }
-    if ( path.empty() )
-    {
-        path = L"/";
-    }
-
-    HINTERNET session = WinHttpOpen( L"OpenVSP-R2-AI/1.0",
-                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 );
-    if ( !session )
-    {
-        error = "无法初始化网络会话（WinHTTP）。";
+        WipeString( request_json );
+        error = "未找到 AI 后端脚本（ai\\ai_design_agent.py）。";
         return false;
     }
-    WinHttpSetTimeouts( session, 8000, 8000, 15000, 30000 );
-
-    HINTERNET connect = WinHttpConnect( session, host.c_str(), components.nPort, 0 );
-    if ( !connect )
+    const std::string command = "\"" + python + "\" \"" + agent + "\" --provider-rpc";
+    CaptureResult captured = RunCapture( python, command, ai_dir, timeout_ms, request_json, cancel_flag );
+    WipeString( request_json );
+    if ( !captured.started )
     {
-        WinHttpCloseHandle( session );
-        error = "无法连接到服务器，请检查网络/代理设置。";
+        error = "无法启动 Python 网络代理子进程：" + captured.error;
         return false;
     }
-
-    const DWORD flags = ( components.nScheme == INTERNET_SCHEME_HTTPS ) ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET request = WinHttpOpenRequest( connect, L"GET", path.c_str(), nullptr,
-                                            WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES, flags );
-    if ( !request )
+    if ( captured.canceled )
     {
-        WinHttpCloseHandle( connect );
-        WinHttpCloseHandle( session );
-        error = "无法创建请求。";
+        error = "请求已取消。";
         return false;
     }
-
-    std::wstring headers = L"Accept: application/json\r\nUser-Agent: OpenVSP-R2-AI/1.0\r\n";
-    if ( !bearer_token.empty() )
+    if ( captured.timed_out )
     {
-        headers += L"Authorization: Bearer " + Widen( bearer_token ) + L"\r\n";
+        error = "请求超时，请检查网络连接、代理或服务商地址。";
+        return false;
     }
-
-    BOOL ok = WinHttpSendRequest( request, headers.c_str(),
-                                  static_cast<DWORD>( -1 ), WINHTTP_NO_REQUEST_DATA, 0, 0, 0 );
-    if ( ok )
+    response_body = Trim( captured.output );
+    if ( ExtractJsonBool( response_body, "ok" ) == "true" )
     {
-        ok = WinHttpReceiveResponse( request, nullptr );
+        return true;
     }
-
-    DWORD status = 0;
-    DWORD status_size = sizeof( status );
-    if ( ok )
+    error = ExtractJsonString( response_body, "error" );
+    if ( error.empty() )
     {
-        WinHttpQueryHeaders( request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
-                             WINHTTP_NO_HEADER_INDEX );
+        error = response_body.empty()
+                    ? ( "请求失败（退出码 " + std::to_string( captured.exit_code ) + "）。" )
+                    : response_body.substr( 0, 300 );
     }
-
-    if ( !ok )
-    {
-        const DWORD last = GetLastError();
-        std::ostringstream stream;
-        stream << "网络请求失败（错误码 " << last << "）。";
-        error = stream.str();
-    }
-    else if ( status != 200 )
-    {
-        std::ostringstream stream;
-        stream << "服务器返回 HTTP " << status << "，请检查 API Key、地址或权限。";
-        error = stream.str();
-    }
-    else
-    {
-        DWORD available = 0;
-        do
-        {
-            available = 0;
-            if ( !WinHttpQueryDataAvailable( request, &available ) )
-            {
-                break;
-            }
-            if ( available == 0 )
-            {
-                break;
-            }
-            std::vector<char> buffer( available + 1, '\0' );
-            DWORD received = 0;
-            if ( !WinHttpReadData( request, buffer.data(), available, &received ) )
-            {
-                break;
-            }
-            body.append( buffer.data(), received );
-        }
-        while ( available > 0 );
-    }
-
-    WinHttpCloseHandle( request );
-    WinHttpCloseHandle( connect );
-    WinHttpCloseHandle( session );
-    return error.empty();
+    return false;
 }
 
 std::function<bool( const std::string& )> g_ImportModelHandler;
@@ -1076,136 +1522,6 @@ std::string FindNewestVsp3( const std::string& directory )
     return best;
 }
 
-bool HttpPostJson( const std::string& url, const std::string& bearer_token,
-                   const std::string& payload, std::string& body, std::string& error )
-{
-    body.clear();
-    error.clear();
-
-    const std::wstring wide_url = Widen( url );
-    URL_COMPONENTS components;
-    std::memset( &components, 0, sizeof( components ) );
-    components.dwStructSize = sizeof( components );
-    components.dwSchemeLength = static_cast<DWORD>( -1 );
-    components.dwHostNameLength = static_cast<DWORD>( -1 );
-    components.dwUrlPathLength = static_cast<DWORD>( -1 );
-    components.dwExtraInfoLength = static_cast<DWORD>( -1 );
-
-    if ( !WinHttpCrackUrl( wide_url.c_str(), 0, 0, &components ) )
-    {
-        error = "请求地址格式无效，请填写完整 URL（含 https://）。";
-        return false;
-    }
-
-    const std::wstring host( components.lpszHostName, components.dwHostNameLength );
-    std::wstring path( components.lpszUrlPath, components.dwUrlPathLength );
-    if ( components.lpszExtraInfo && components.dwExtraInfoLength > 0 )
-    {
-        path.append( components.lpszExtraInfo, components.dwExtraInfoLength );
-    }
-    if ( path.empty() )
-    {
-        path = L"/";
-    }
-
-    HINTERNET session = WinHttpOpen( L"OpenVSP-R2-AI/1.0",
-                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 );
-    if ( !session )
-    {
-        error = "无法初始化网络会话（WinHTTP）。";
-        return false;
-    }
-    WinHttpSetTimeouts( session, 8000, 8000, 15000, 30000 );
-
-    HINTERNET connect = WinHttpConnect( session, host.c_str(), components.nPort, 0 );
-    if ( !connect )
-    {
-        WinHttpCloseHandle( session );
-        error = "无法连接到服务器，请检查网络/代理设置。";
-        return false;
-    }
-
-    const DWORD flags = ( components.nScheme == INTERNET_SCHEME_HTTPS ) ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET request = WinHttpOpenRequest( connect, L"POST", path.c_str(), nullptr,
-                                            WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES, flags );
-    if ( !request )
-    {
-        WinHttpCloseHandle( connect );
-        WinHttpCloseHandle( session );
-        error = "无法创建请求。";
-        return false;
-    }
-
-    std::wstring headers = L"Content-Type: application/json\r\nAccept: application/json\r\nUser-Agent: OpenVSP-R2-AI/1.0\r\n";
-    if ( !bearer_token.empty() )
-    {
-        headers += L"Authorization: Bearer " + Widen( bearer_token ) + L"\r\n";
-    }
-
-    BOOL ok = WinHttpSendRequest( request, headers.c_str(),
-                                  static_cast<DWORD>( -1 ), reinterpret_cast<LPVOID>( const_cast<char*>( payload.data() ) ),
-                                  static_cast<DWORD>( payload.size() ),
-                                  static_cast<DWORD>( payload.size() ), 0 );
-    if ( ok )
-    {
-        ok = WinHttpReceiveResponse( request, nullptr );
-    }
-
-    DWORD status = 0;
-    DWORD status_size = sizeof( status );
-    if ( ok )
-    {
-        WinHttpQueryHeaders( request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
-                             WINHTTP_NO_HEADER_INDEX );
-    }
-
-    if ( !ok )
-    {
-        const DWORD last = GetLastError();
-        std::ostringstream stream;
-        stream << "网络请求失败（错误码 " << last << "）。";
-        error = stream.str();
-    }
-    else if ( status != 200 )
-    {
-        std::ostringstream stream;
-        stream << "服务器返回 HTTP " << status << "，请检查 API Key、地址或权限。";
-        error = stream.str();
-    }
-    else
-    {
-        DWORD available = 0;
-        do
-        {
-            available = 0;
-            if ( !WinHttpQueryDataAvailable( request, &available ) )
-            {
-                break;
-            }
-            if ( available == 0 )
-            {
-                break;
-            }
-            std::vector<char> buffer( available + 1, '\0' );
-            DWORD received = 0;
-            if ( !WinHttpReadData( request, buffer.data(), available, &received ) )
-            {
-                break;
-            }
-            body.append( buffer.data(), received );
-        }
-        while ( available > 0 );
-    }
-
-    WinHttpCloseHandle( request );
-    WinHttpCloseHandle( connect );
-    WinHttpCloseHandle( session );
-    return error.empty();
-}
-
 struct LogMessage
 {
     std::string text;
@@ -1213,8 +1529,20 @@ struct LogMessage
 
 struct VerifyMessage
 {
-    bool ok;
+    uint64_t gen = 0;
+    int provider_index = 0;
+    bool ok = false;
     std::string text;
+};
+
+struct FetchModelsMessage
+{
+    uint64_t gen = 0;
+    int provider_index = 0;
+    bool ok = false;
+    std::vector<std::string> ids;
+    std::string error;
+    std::string body_preview;
 };
 
 struct StatusMessage
@@ -1243,13 +1571,13 @@ std::string FullPathOf( const std::string& path )
     {
         return path;
     }
-    wchar_t buffer[32768];
-    const DWORD n = GetFullPathNameW( wide.c_str(), 32768, buffer, nullptr );
-    if ( n == 0 || n >= 32768 )
+    std::vector<wchar_t> buffer( 32768, L'\0' );
+    const DWORD n = GetFullPathNameW( wide.c_str(), static_cast<DWORD>( buffer.size() ), buffer.data(), nullptr );
+    if ( n == 0 || n >= buffer.size() )
     {
         return path;
     }
-    return Narrow( std::wstring( buffer, n ) );
+    return Narrow( std::wstring( buffer.data(), n ) );
 }
 
 std::string ReadInstallContext( const std::string& mcp_dir )
@@ -1307,7 +1635,12 @@ void MCPCopyCB( Fl_Widget*, void* )
 {
     if ( g_MCPBuffer )
     {
-        Fl::copy( g_MCPBuffer->text(), g_MCPBuffer->length(), 1 );
+        char* txt = g_MCPBuffer->text();
+        if ( txt )
+        {
+            Fl::copy( txt, g_MCPBuffer->length(), 1 );
+            std::free( txt );
+        }
     }
 }
 
@@ -1342,18 +1675,18 @@ void AIDesignWindow::ShowMCPTutorial()
 {
     // 提示词主体保持可移植；安装程序写入的本机路径作为可选加速信息。
     const std::string ai_dir = FullPathOf( ResolveAIDir() );
-    const std::string mcp_dir = FullPathOf( JoinPath( ai_dir, "..\\mcp" ) );
-    const std::string install_context = ReadInstallContext( mcp_dir );
-    const char* portable_prompt = R"OVSP_PROMPT(你是 OpenVSP 飞行器设计代理。请使用目标电脑上安装的 OpenVSP AI R2 MCP 服务器完成设计、分析和报告任务。
+    const std::string mcp_dir = ai_dir.empty() ? std::string() : FullPathOf( JoinPath( ai_dir, "..\\mcp" ) );
+    const std::string install_context = mcp_dir.empty() ? std::string() : ReadInstallContext( mcp_dir );
+    const char* portable_prompt = R"OVSP_PROMPT(你是 OpenVSP 飞行器设计代理。请使用目标电脑上安装的 OpenVSP AI V3.1 MCP 服务器完成设计、分析和报告任务。
 
 【0. 重要：路径可移植】
 本提示词不绑定任何一台电脑的绝对路径。请先在本机解析下面两个变量，不要照抄示例路径：
-  APP_ROOT = OpenVSP AI R2 安装目录（目录内应有 vsp.exe、ai\、mcp\）
+  APP_ROOT = OpenVSP AI V3.1 安装目录（目录内应有 vsp.exe、ai\、mcp\）
   PYTHON   = 本机 Python 3.13 解释器（优先 APP_ROOT\ai\python\python.exe，其次 APP_ROOT\.venv\Scripts\python.exe）
 
 【1. 定位 APP_ROOT】
-1. 优先读取环境变量 OPENVSP_R2_ROOT 或 OPENVSP_ROOT；
-2. 如果 OpenVSP AI R2 正在运行，可直接从进程取得 vsp.exe 路径：
+1. 优先读取环境变量 OPENVSP_V31_ROOT、OPENVSP_R3_ROOT、OPENVSP_R2_ROOT 或 OPENVSP_ROOT；
+2. 如果 OpenVSP AI V3.1 正在运行，可直接从进程取得 vsp.exe 路径：
      Get-Process vsp -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path
    把 vsp.exe 所在目录设为 APP_ROOT；
 3. 如果软件未运行，检查开始菜单快捷方式：
@@ -1369,10 +1702,12 @@ void AIDesignWindow::ShowMCPTutorial()
 7. 确认 APP_ROOT 后，把 OPENVSP_ROOT 设置为 APP_ROOT。
 
 【2. 检查 Python 和依赖】
-优先使用 APP_ROOT\ai\python\python.exe（安装包内置），其次 APP_ROOT\.venv\Scripts\python.exe，最后使用系统 Python 3.13。
-若目标电脑没有 Python，先向用户说明并安装官方 Python（勾选 Add to PATH），不要假设已有依赖。
-  & $PYTHON -c "import sys; print(sys.version)"
+优先使用 APP_ROOT\ai\python\python.exe（安装包内置，已预装全部依赖且不含 pip），其次 APP_ROOT\.venv\Scripts\python.exe，最后使用系统 Python 3.13。
+先检查依赖是否已可用（内置 Python 通常直接通过，无需运行 pip）：
+  & $PYTHON -c "import sys, numpy, docx, matplotlib, pypdf, openpyxl, PIL, defusedxml; print(sys.version)"
+若回退到缺少依赖的系统 Python，再使用系统 Python 安装（不要对无 pip 的内置 Python 运行 -m pip install）：
   & $PYTHON -m pip install -r "$APP_ROOT\ai\requirements.txt"
+若目标电脑没有 Python，先向用户说明并安装官方 Python（勾选 Add to PATH），不要假设已有依赖。
 如果依赖安装失败，报告缺少的包，不要修改系统 Python 或删除用户环境。
 
 【3. 注册 MCP 服务器】
@@ -1395,8 +1730,8 @@ void AIDesignWindow::ShowMCPTutorial()
 
 【5. 可用工具】
 以目标电脑 MCP tools/list 为准，主要包括：
-  openvsp_new_model, openvsp_build_aircraft, openvsp_get_geometry,
-  openvsp_modify_parameter, openvsp_run_vspaero, openvsp_export,
+  openvsp_status, openvsp_new_model, openvsp_build_aircraft,
+  openvsp_get_geometry, openvsp_run_vspaero, openvsp_export,
   openvsp_generate_report, openvsp_list_files。
 
 【6. 安装前检查】
@@ -1418,7 +1753,7 @@ void AIDesignWindow::ShowMCPTutorial()
 
     if ( !g_MCPWindow )
     {
-        Fl_Window* win = new Fl_Window( 920, 670, "OpenVSP AI R2 MCP 调用提示词" );
+        Fl_Window* win = new Fl_Window( 920, 670, "OpenVSP AI V3.1 MCP 调用提示词" );
         win->begin();
         Fl_Box* title = new Fl_Box( 15, 8, 890, 28,
             "MCP 调用提示词 — 可复制到其他电脑的 Agent / Harness" );
@@ -1460,14 +1795,384 @@ AIDesignWindow* AIDesignWindow::GetInstance()
     return g_AIDesignWindow;
 }
 
-void AIDesignWindow::ShowWindow()
+namespace
+{
+struct DomainPreset
+{
+    const char* id;
+    const char* label;
+    const char* prompt_hint;
+    const char* example_prompt;
+};
+
+const DomainPreset kDomainPresets[] = {
+    {
+        "auto",
+        "自动识别（整机 · 螺旋桨 · 翼型）",
+        "设计需求（自然语言：支持整机飞行器、螺旋桨正向/反推、翼型 XFOIL 分析/修型/PARSEC 优化）:",
+        "设计一架常规布局电动长航时无人机，最大起飞重量 25 kg，海拔 1000 m，"
+        "巡航速度 25 m/s，失速速度不超过 12 m/s，有效载荷 5 kg；"
+        "翼展不超过 4.5 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
+        "和电动动力，翼型根据巡航工况从翼型库自动选择。请生成 OpenVSP 模型，"
+        "完成 VSPAERO 气动计算、CLmax、巡航升阻比、静稳定裕度、功率需求与续航估算，"
+        "并生成设计报告。"
+    },
+    {
+        "aircraft",
+        "整机飞行器（常规 · V尾 · 飞翼 · 鸭翼 · 串列翼）",
+        "整机设计需求（重量、海拔、巡航/失速速度、五类布局、动力、静稳定裕度、翼型/尾翼等）:",
+        "设计一架常规布局电动长航时无人机，最大起飞重量 25 kg，海拔 1000 m，"
+        "巡航速度 25 m/s，失速速度不超过 12 m/s，有效载荷 5 kg；"
+        "翼展不超过 4.5 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
+        "和电动动力，翼型根据巡航工况从翼型库自动选择。请生成 OpenVSP 模型，"
+        "完成 VSPAERO 气动计算、CLmax、巡航升阻比、静稳定裕度、功率需求与续航估算，"
+        "并生成设计报告。"
+    },
+    {
+        "propeller",
+        "螺旋桨设计（电动 · 油动 · 直升机 · 单桨与共轴）",
+        "螺旋桨设计需求（直径/叶数/桨距/转速/海拔/前飞速度，或目标推力/功率上限反推、共轴双桨、翼型等）:",
+        "设计一个电动螺旋桨，目标推力 15 N，直径 0.4 m，3 叶，转速 4000 rpm，海拔 500 m，"
+        "采用 NACA 4412 翼型；自动反推几何桨距，完成 OpenVSP PROP 建模、"
+        "VSPAERO 非定常旋翼气动计算与 BEMT 校核，并生成螺旋桨设计报告。"
+    },
+    {
+        "airfoil",
+        "翼型设计（1647 UIUC库 · XFOIL 6.99 · 修型与襟翼）",
+        "翼型设计需求（指定 UIUC/NACA 翼型或上传 .dat、雷诺数 Re、迎角、弯度/厚度/前后缘襟翼修型或 PARSEC 优化）:",
+        "基于 Clark Y 翼型，在雷诺数 50 万、设计迎角 4 度工况下执行 XFOIL 气动分析与 "
+        "PARSEC-10 遗传算法优化（兼顾高升阻比与低俯仰力矩，相对厚度保持约 12%），"
+        "导出 .dat 翼型坐标、OpenVSP 预览模型与设计报告。"
+    },
+};
+const int kDomainPresetCount = static_cast<int>( sizeof( kDomainPresets ) / sizeof( kDomainPresets[0] ) );
+
+bool IsBuiltInExamplePrompt( const std::string& text )
+{
+    const std::string t = Trim( text );
+    if ( t.empty() )
+    {
+        return true;
+    }
+    for ( int i = 0; i < kDomainPresetCount; ++i )
+    {
+        if ( t == Trim( kDomainPresets[i].example_prompt ) )
+        {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+void AIDesignWindow::ShowWindow( const std::string& domain )
 {
     AIDesignWindow* window = GetInstance();
+    if ( !domain.empty() )
+    {
+        window->SetDomain( domain, true );
+    }
     window->show();
-    window->Fl_Window::redraw();
+    window->Fl_Double_Window::redraw();
 }
 
-AIDesignWindow::AIDesignWindow() : Fl_Window( 940, 660, "OpenVSP AI R2 · AI 飞行器设计助手" )
+bool AIDesignWindow::IsForwardTabActive() const
+{
+    return m_MainTabs && m_ForwardTabGroup && ( m_MainTabs->value() == m_ForwardTabGroup );
+}
+
+bool AIDesignWindow::IsDynamicsTabActive() const
+{
+    return m_MainTabs && m_DynamicsTabGroup && ( m_MainTabs->value() == m_DynamicsTabGroup );
+}
+
+void AIDesignWindow::SyncDynamicsTabBounds()
+{
+    if ( !m_MainTabs || !m_DynamicsTabGroup )
+    {
+        return;
+    }
+    const Fl_Widget* ref = m_ForwardTabGroup ? static_cast<const Fl_Widget*>( m_ForwardTabGroup )
+                                             : static_cast<const Fl_Widget*>( m_AITabGroup );
+    if ( !ref )
+    {
+        return;
+    }
+    const int rx = ref->x();
+    const int ry = ref->y();
+    const int rw = ref->w();
+    const int rh = ref->h();
+    if ( rw <= 0 || rh <= 0 )
+    {
+        return;
+    }
+    const bool group_mismatch =
+        ( m_DynamicsTabGroup->x() != rx || m_DynamicsTabGroup->y() != ry ||
+          m_DynamicsTabGroup->w() != rw || m_DynamicsTabGroup->h() != rh );
+    if ( group_mismatch )
+    {
+        m_DynamicsTabGroup->resize( rx, ry, rw, rh );
+    }
+    if ( m_DynamicsPanel )
+    {
+        const int px = rx + 2;
+        const int py = ry + 2;
+        const int pw = std::max( 200, rw - 4 );
+        const int ph = std::max( 200, rh - 4 );
+        if ( m_DynamicsPanel->x() != px || m_DynamicsPanel->y() != py ||
+             m_DynamicsPanel->w() != pw || m_DynamicsPanel->h() != ph )
+        {
+            m_DynamicsPanel->resize( px, py, pw, ph );
+        }
+    }
+    if ( group_mismatch && m_DynamicsTabGroup->parent() == m_MainTabs )
+    {
+        m_MainTabs->init_sizes();
+    }
+}
+
+void AIDesignWindow::resize( int X, int Y, int W, int H )
+{
+    Fl_Double_Window::resize( X, Y, W, H );
+    // 动稳定性标签页在螺旋桨/翼型领域会从 Fl_Tabs 暂时移出；窗口缩放或跨屏 DPI 变化时
+    // 仍同步更新其几何尺寸，防止切回整机领域后右侧 3D 姿态动画窗与底部读数被裁切遮挡。
+    SyncDynamicsTabBounds();
+}
+
+void AIDesignWindow::SwitchToTab( const std::string& tab_name )
+{
+    if ( !m_MainTabs || !m_AITabGroup || !m_ForwardTabGroup )
+    {
+        return;
+    }
+    if ( tab_name == "dynamics" && m_DynamicsTabGroup )
+    {
+        const std::string dom = CurrentDomainId();
+        if ( dom == "propeller" || dom == "airfoil" )
+        {
+            SetDomain( "aircraft", false );
+        }
+        SyncDynamicsTabBounds();
+        if ( m_DynamicsTabGroup->parent() != m_MainTabs )
+        {
+            m_MainTabs->add( m_DynamicsTabGroup );
+        }
+        SyncDynamicsTabBounds();
+        if ( m_DynamicsPanel && m_ForwardHost )
+        {
+            m_DynamicsPanel->SyncFromAircraft( m_ForwardHost->GetAircraftSnapshot(), true );
+        }
+        m_MainTabs->value( m_DynamicsTabGroup );
+    }
+    else if ( tab_name == "forward" )
+    {
+        if ( m_DynamicsPanel ) m_DynamicsPanel->StopAnimation();
+        if ( m_ForwardHost )
+        {
+            m_ForwardHost->SetDomain( CurrentDomainId() );
+        }
+        m_MainTabs->value( m_ForwardTabGroup );
+    }
+    else
+    {
+        if ( m_DynamicsPanel ) m_DynamicsPanel->StopAnimation();
+        m_MainTabs->value( m_AITabGroup );
+    }
+    UpdateActionLabelsForTab();
+    m_MainTabs->redraw();
+}
+
+void AIDesignWindow::UpdateActionLabelsForTab()
+{
+    const bool fwd = IsForwardTabActive();
+    const bool dyn = IsDynamicsTabActive();
+    if ( m_StartButton )
+    {
+        m_StartButton->copy_label( dyn ? "高保真动稳求解" : ( fwd ? "开始正向计算" : "开始设计" ) );
+        m_StartButton->tooltip( dyn
+            ? "基于当前正向几何参数运行真实 OpenVSP + VSPAERO -stab 高保真动稳定性求解并生成 Word 报告"
+            : ( fwd
+                ? "按当前正向设计面板参数运行完整 OpenVSP + VSPAERO / XFOIL 求解并生成 Word 设计报告"
+                : "按自然语言需求与附件调用 AI / 离线设计流程生成模型与设计报告" ) );
+        m_StartButton->redraw();
+    }
+    if ( m_GAButton )
+    {
+        m_GAButton->tooltip( fwd
+            ? "以当前正向设计参数为精确基线运行遗传算法优化（整机 VSPAERO GA / 螺旋桨 GA / 翼型 PARSEC-10 GA）"
+            : "在当前设计领域运行遗传算法优化（整机 VSPAERO GA / 螺旋桨 GA / 翼型 PARSEC-10 XFOIL GA）" );
+    }
+}
+
+void AIDesignWindow::MainTabCB( Fl_Widget*, void* data )
+{
+    AIDesignWindow* window = static_cast<AIDesignWindow*>( data );
+    if ( !window ) return;
+    if ( window->IsDynamicsTabActive() )
+    {
+        window->SyncDynamicsTabBounds();
+        if ( window->m_ForwardHost ) window->m_ForwardHost->StopPropellerSpin();
+        if ( window->m_DynamicsPanel && window->m_ForwardHost )
+        {
+            window->m_DynamicsPanel->SyncFromAircraft( window->m_ForwardHost->GetAircraftSnapshot(), true );
+        }
+    }
+    else
+    {
+        if ( window->m_DynamicsPanel ) window->m_DynamicsPanel->StopAnimation();
+        if ( !window->IsForwardTabActive() && window->m_ForwardHost )
+        {
+            window->m_ForwardHost->StopPropellerSpin();
+        }
+        if ( window->IsForwardTabActive() && window->m_ForwardHost )
+        {
+            window->m_ForwardHost->SetDomain( window->CurrentDomainId() );
+        }
+    }
+    window->UpdateActionLabelsForTab();
+}
+
+std::string AIDesignWindow::CurrentDomainId() const
+{
+    if ( !m_DomainChoice )
+    {
+        return "auto";
+    }
+    const int idx = m_DomainChoice->value();
+    if ( idx >= 0 && idx < kDomainPresetCount )
+    {
+        return kDomainPresets[idx].id;
+    }
+    return "auto";
+}
+
+void AIDesignWindow::SetDomain( const std::string& domain, bool fill_example )
+{
+    int target = 0;
+    for ( int i = 0; i < kDomainPresetCount; ++i )
+    {
+        if ( domain == kDomainPresets[i].id )
+        {
+            target = i;
+            break;
+        }
+    }
+    if ( m_DomainChoice )
+    {
+        m_DomainChoice->value( target );
+    }
+    if ( m_PromptLabel )
+    {
+        m_PromptLabel->copy_label( kDomainPresets[target].prompt_hint );
+        m_PromptLabel->redraw();
+    }
+    if ( fill_example && m_PromptInput )
+    {
+        const std::string cur = m_PromptInput->value() ? m_PromptInput->value() : "";
+        if ( IsBuiltInExamplePrompt( cur ) )
+        {
+            m_PromptInput->value( kDomainPresets[target].example_prompt );
+            m_PromptInput->position( 0 );
+        }
+    }
+    const std::string dom_id = kDomainPresets[target].id;
+    if ( m_TitleBox )
+    {
+        if ( dom_id == "aircraft" )
+        {
+            m_TitleBox->copy_label( "AI 整机设计工作台（自然语言 AI + 正向设计 + 动稳定性分析）" );
+            copy_label( "OpenVSP AI V3.1 · AI 整机设计（自然语言 + 正向设计 + 动稳定性）" );
+        }
+        else if ( dom_id == "propeller" )
+        {
+            m_TitleBox->copy_label( "AI 螺旋桨设计工作台（自然语言 AI + 嵌入式参数化正向设计）" );
+            copy_label( "OpenVSP AI V3.1 · AI 螺旋桨设计（自然语言 + 正向设计）" );
+        }
+        else if ( dom_id == "airfoil" )
+        {
+            m_TitleBox->copy_label( "AI 翼型设计工作台（自然语言 AI + 嵌入式翼型库／修型／XFOIL）" );
+            copy_label( "OpenVSP AI V3.1 · AI 翼型设计（自然语言 + 正向设计）" );
+        }
+        else
+        {
+            m_TitleBox->copy_label( "OpenVSP AI V3.1 辅助设计工作台（自然语言 AI + 正向设计 + 动稳）" );
+            copy_label( "OpenVSP AI V3.1 · AI 整机 / 螺旋桨 / 翼型设计助手" );
+        }
+        m_TitleBox->redraw();
+    }
+    if ( m_ForwardTabGroup )
+    {
+        if ( dom_id == "propeller" ) m_ForwardTabGroup->copy_label( "  螺旋桨正向设计（参数化）  " );
+        else if ( dom_id == "airfoil" ) m_ForwardTabGroup->copy_label( "  翼型正向设计（库·修型·XFOIL）  " );
+        else m_ForwardTabGroup->copy_label( "  整机正向设计（参数化）  " );
+    }
+    if ( m_ForwardHost )
+    {
+        m_ForwardHost->SetDomain( dom_id );
+    }
+    // 动稳定性与操纵性标签页仅在整机 / 自动识别领域显示，螺旋桨与翼型领域自动隐藏
+    if ( m_MainTabs && m_DynamicsTabGroup )
+    {
+        const bool show_dyn = ( dom_id == "aircraft" || dom_id == "auto" );
+        if ( show_dyn )
+        {
+            SyncDynamicsTabBounds();
+            if ( m_DynamicsTabGroup->parent() != m_MainTabs )
+            {
+                m_MainTabs->add( m_DynamicsTabGroup );
+            }
+            SyncDynamicsTabBounds();
+            if ( m_DynamicsPanel && m_ForwardHost )
+            {
+                m_DynamicsPanel->SyncFromAircraft( m_ForwardHost->GetAircraftSnapshot(), true );
+            }
+        }
+        else
+        {
+            if ( m_DynamicsPanel ) m_DynamicsPanel->StopAnimation();
+            if ( m_MainTabs->value() == m_DynamicsTabGroup && m_ForwardTabGroup )
+            {
+                m_MainTabs->value( m_ForwardTabGroup );
+            }
+            if ( m_DynamicsTabGroup->parent() == m_MainTabs )
+            {
+                m_MainTabs->remove( m_DynamicsTabGroup );
+            }
+        }
+    }
+    if ( m_MainTabs )
+    {
+        m_MainTabs->redraw();
+    }
+    UpdateActionLabelsForTab();
+}
+
+void AIDesignWindow::DomainCB( Fl_Widget*, void* data )
+{
+    AIDesignWindow* window = static_cast<AIDesignWindow*>( data );
+    if ( window )
+    {
+        window->SetDomain( window->CurrentDomainId(), true );
+    }
+}
+
+void AIDesignWindow::FillExampleCB( Fl_Widget*, void* data )
+{
+    AIDesignWindow* window = static_cast<AIDesignWindow*>( data );
+    if ( !window || !window->m_PromptInput )
+    {
+        return;
+    }
+    int idx = window->m_DomainChoice ? window->m_DomainChoice->value() : 0;
+    if ( idx < 0 || idx >= kDomainPresetCount )
+    {
+        idx = 0;
+    }
+    window->m_PromptInput->value( kDomainPresets[idx].example_prompt );
+    window->m_PromptInput->position( 0 );
+}
+
+AIDesignWindow::AIDesignWindow() : Fl_Double_Window( 1060, 776, "OpenVSP AI V3.1 · AI 整机 / 螺旋桨 / 翼型设计助手" )
 {
     BuildWidgets();
     LoadSettings();
@@ -1517,18 +2222,58 @@ AIDesignWindow::AIDesignWindow() : Fl_Window( 940, 660, "OpenVSP AI R2 · AI 飞
         RefreshCaseList();
     }
 
+    const std::string domain_preload = GetEnvUtf8( "OPENVSP_AI_DOMAIN" );
+    if ( !domain_preload.empty() )
+    {
+        SetDomain( domain_preload, true );
+    }
+    const std::string tab_preload = GetEnvUtf8( "OPENVSP_AI_TAB" );
+    if ( !tab_preload.empty() )
+    {
+        SwitchToTab( tab_preload );
+    }
+    const std::string dyn_view_preload = GetEnvUtf8( "OPENVSP_AI_DYN_VIEW" );
+    if ( m_DynamicsPanel && dyn_view_preload == "splane" )
+    {
+        m_DynamicsPanel->SetVisualView( 1 );
+    }
+
     end();
+    size_range( 960, 700 );
     resizable( this );
 }
 
-AIDesignWindow::~AIDesignWindow()
+void AIDesignWindow::ShutdownWorkers( bool save_config )
 {
-    StoreCurrentConfig( false );
-    SaveSettings();
-    m_StopRequested = true;
-    if ( m_ProcessHandle )
+    if ( m_DynamicsPanel )
     {
-        TerminateProcess( static_cast<HANDLE>( m_ProcessHandle ), 1 );
+        m_DynamicsPanel->StopAnimation();
+    }
+    if ( m_ForwardHost )
+    {
+        m_ForwardHost->StopPropellerSpin();
+    }
+    Fl::remove_timeout( FinishPollCB, this );
+    if ( save_config )
+    {
+        StoreCurrentConfig( false );
+        if ( m_ConfigDirty )
+        {
+            SaveSettings();
+        }
+    }
+    m_StopRequested = true;
+    m_CancelRpc = true;
+    {
+        std::lock_guard<std::mutex> lock( m_ProcessMutex );
+        if ( m_JobHandle )
+        {
+            TerminateJobObject( static_cast<HANDLE>( m_JobHandle ), 1 );
+        }
+        else if ( m_ProcessHandle )
+        {
+            TerminateProcess( static_cast<HANDLE>( m_ProcessHandle ), 1 );
+        }
     }
     if ( m_ReaderThread.joinable() )
     {
@@ -1538,6 +2283,40 @@ AIDesignWindow::~AIDesignWindow()
     {
         m_VerifyThread.join();
     }
+    if ( m_FetchThread.joinable() )
+    {
+        m_FetchThread.join();
+    }
+}
+
+void AIDesignWindow::ShutdownIfRunning()
+{
+    if ( !g_AIDesignWindow )
+    {
+        return;
+    }
+    g_AIDesignWindow->ShutdownWorkers( true );
+}
+
+AIDesignWindow::~AIDesignWindow()
+{
+    ShutdownWorkers( true );
+    for ( auto& kv : m_ProviderKeys )
+    {
+        WipeString( kv.second );
+    }
+    m_ProviderKeys.clear();
+    if ( m_LogDisplay )
+    {
+        m_LogDisplay->buffer( nullptr );
+    }
+    delete m_LogBuffer;
+    m_LogBuffer = nullptr;
+    if ( m_DynamicsTabGroup && m_DynamicsTabGroup->parent() == nullptr )
+    {
+        delete m_DynamicsTabGroup;
+        m_DynamicsTabGroup = nullptr;
+    }
     g_AIDesignWindow = nullptr;
 }
 
@@ -1545,152 +2324,250 @@ void AIDesignWindow::BuildWidgets()
 {
     begin();
 
-    Fl_Box* title = new Fl_Box( 15, 8, 910, 24,
-                                "AI 飞行器设计与优化（OpenAI 兼容 API / 内置设计报告模板）" );
-    title->labelfont( FL_HELVETICA_BOLD );
-    title->labelsize( 14 );
+    // ---- 顶栏：标题 + 设计领域切换 ----
+    m_TitleBox = new Fl_Box( 14, 6, 560, 26,
+                             "OpenVSP AI V3.1 辅助设计工作台（自然语言 AI + 嵌入式正向设计）" );
+    m_TitleBox->labelfont( FL_HELVETICA_BOLD );
+    m_TitleBox->labelsize( 14 );
+    m_TitleBox->align( FL_ALIGN_LEFT | FL_ALIGN_INSIDE );
 
-    // Provider row
-    Fl_Box* provider_label = new Fl_Box( 15, 44, 80, 24, "服务商:" );
-    provider_label->align( FL_ALIGN_RIGHT | FL_ALIGN_INSIDE );
-    m_ProviderChoice = new Fl_Choice( 100, 44, 190, 24 );
-    for ( int i = 0; i < kProviderCount; ++i )
+    Fl_Box* domain_label = new Fl_Box( 578, 7, 74, 24, "设计领域:" );
+    domain_label->align( FL_ALIGN_RIGHT | FL_ALIGN_INSIDE );
+    domain_label->labelsize( 12 );
+    m_DomainChoice = new Fl_Choice( 656, 7, 390, 24 );
+    m_DomainChoice->textsize( 12 );
+    for ( int i = 0; i < kDomainPresetCount; ++i )
     {
-        m_ProviderChoice->add( kProviders[i].label );
+        m_DomainChoice->add( kDomainPresets[i].label );
     }
-    m_ProviderChoice->value( 0 );
-    m_ProviderChoice->callback( ProviderCB, this );
+    m_DomainChoice->value( 0 );
+    m_DomainChoice->callback( DomainCB, this );
+    m_DomainChoice->tooltip( "选择整机飞行器、螺旋桨或翼型通道；自然语言 AI 与嵌入式正向设计面板同步切换" );
 
-    Fl_Box* url_label = new Fl_Box( 300, 44, 70, 24, "请求地址:" );
-    url_label->align( FL_ALIGN_RIGHT | FL_ALIGN_INSIDE );
-    m_BasePresetChoice = new Fl_Choice( 375, 44, 245, 24 );
-    m_BasePresetChoice->callback( BasePresetCB, this );
-    m_BasePresetChoice->tooltip( "按服务商选择请求地址；最后一项“自定义…”可手动输入" );
-    m_BaseUrlInput = new Fl_Input( 625, 44, 295, 24 );
-    m_BaseUrlInput->callback( BaseUrlInputCB, this );
-    m_BaseUrlInput->tooltip( "实际请求地址（base_url）；选择预设后可继续编辑，最后一项为自定义" );
-    UpdateBaseUrlChoices( 0, "" );
+    // ---- 主工作区标签页：自然语言 AI 设计 + 嵌入式正向设计 ----
+    m_MainTabs = new Fl_Tabs( 14, 38, 1032, 446 );
+    m_MainTabs->labelsize( 13 );
+    m_MainTabs->selection_color( fl_rgb_color( 219, 234, 254 ) );
+    m_MainTabs->callback( MainTabCB, this );
 
-    // API key / model row
-    Fl_Box* key_label = new Fl_Box( 15, 78, 80, 24, "API Key:" );
-    key_label->align( FL_ALIGN_RIGHT | FL_ALIGN_INSIDE );
-    m_ApiKeyInput = new Fl_Input( 100, 78, 300, 24 );
-    m_ApiKeyInput->type( FL_SECRET_INPUT );
+    // === 标签页 1：自然语言 AI 设计 ===
+    m_AITabGroup = new Fl_Group( 14, 66, 1032, 418, "  自然语言 AI 设计  " );
+    m_AITabGroup->labelfont( FL_HELVETICA_BOLD );
+    m_AITabGroup->labelsize( 12 );
+    {
+        // Provider row
+        Fl_Box* provider_label = new Fl_Box( 22, 78, 74, 24, "服务商:" );
+        provider_label->align( FL_ALIGN_RIGHT | FL_ALIGN_INSIDE );
+        m_ProviderChoice = new Fl_Choice( 100, 78, 195, 24 );
+        for ( int i = 0; i < kProviderCount; ++i )
+        {
+            m_ProviderChoice->add( kProviders[i].label );
+        }
+        m_ProviderChoice->value( 0 );
+        m_ProviderChoice->callback( ProviderCB, this );
 
-    m_SaveKeyButton = new Fl_Button( 405, 78, 75, 24, "保存" );
-    m_SaveKeyButton->callback( SaveKeyCB, this );
-    m_SaveKeyButton->tooltip( "将当前 API Key 经 Windows DPAPI 加密保存到本机，"
-                              "并按服务商分别记忆；不会上传到任何第三方" );
+        Fl_Box* url_label = new Fl_Box( 302, 78, 70, 24, "请求地址:" );
+        url_label->align( FL_ALIGN_RIGHT | FL_ALIGN_INSIDE );
+        m_BasePresetChoice = new Fl_Choice( 376, 78, 290, 24 );
+        m_BasePresetChoice->callback( BasePresetCB, this );
+        m_BasePresetChoice->tooltip( "按服务商选择请求地址；最后一项“自定义…”可手动输入" );
+        m_BaseUrlInput = new Fl_Input( 672, 78, 362, 24 );
+        m_BaseUrlInput->callback( BaseUrlInputCB, this );
+        m_BaseUrlInput->tooltip( "实际请求地址（base_url）；选择预设后可继续编辑，最后一项为自定义" );
+        UpdateBaseUrlChoices( 0, "" );
 
-    m_FetchButton = new Fl_Button( 490, 78, 110, 24, "获取模型列表" );
-    m_FetchButton->callback( FetchCB, this );
+        // API key / model row
+        Fl_Box* key_label = new Fl_Box( 22, 110, 74, 24, "API Key:" );
+        key_label->align( FL_ALIGN_RIGHT | FL_ALIGN_INSIDE );
+        m_ApiKeyInput = new Fl_Input( 100, 110, 330, 24 );
+        m_ApiKeyInput->type( FL_SECRET_INPUT );
 
-    Fl_Box* model_label = new Fl_Box( 610, 78, 50, 24, "模型:" );
-    model_label->align( FL_ALIGN_RIGHT | FL_ALIGN_INSIDE );
-    m_ModelChoice = new Fl_Input_Choice( 665, 78, 260, 24 );
-    m_ModelChoice->callback( ModelCB, this );
+        m_SaveKeyButton = new Fl_Button( 436, 110, 72, 24, "保存" );
+        m_SaveKeyButton->callback( SaveKeyCB, this );
+        m_SaveKeyButton->tooltip( "将当前 API Key 经 Windows DPAPI 加密保存到本机，"
+                                  "并按服务商分别记忆；不会上传到任何第三方" );
 
-    // Prompt
-    Fl_Box* prompt_label = new Fl_Box( 15, 108, 910, 20,
-                                       "设计需求（自然语言：重量、海拔、速度、布局、发动机、翼型/尾翼形式等）:" );
-    prompt_label->align( FL_ALIGN_LEFT | FL_ALIGN_INSIDE );
-    m_PromptInput = new Fl_Multiline_Input( 15, 130, 910, 90 );
-    m_PromptInput->value(
-        "设计一架常规布局电动长航时无人机，最大起飞重量 25 kg，海拔 1000 m，"
-        "巡航速度 25 m/s，失速速度不超过 12 m/s，有效载荷 5 kg；"
-        "翼展不超过 4.5 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
-        "和电动动力，翼型根据巡航工况从翼型库自动选择。请生成 OpenVSP 模型，"
-        "完成 VSPAERO 气动计算、CLmax、巡航升阻比、静稳定裕度、功率需求与续航估算，"
-        "并生成设计报告。" );
+        m_FetchButton = new Fl_Button( 514, 110, 112, 24, "获取模型列表" );
+        m_FetchButton->callback( FetchCB, this );
 
-    // Upload row: technical documents are parsed by the Python backend and merged
-    // into the design requirements.
-    m_UploadButton = new Fl_Button( 15, 226, 125, 26, "上传文档…" );
-    m_UploadButton->callback( UploadCB, this );
-    m_UploadButton->tooltip( "上传 Word/PDF/Excel/TXT/CSV/JSON 等技术资料，"
-                             "AI 解析其中的技术参数、设计输入和设备选型后与设计需求合并" );
-    m_AttachmentOutput = new Fl_Output( 150, 226, 605, 26 );
-    m_AttachmentOutput->value( "未上传文档（可选：Word/PDF/Excel/TXT 等技术资料）" );
-    m_AttachmentOutput->tooltip( "选中的文档路径；解析由 AI 后端完成" );
-    m_ClearAttachmentsButton = new Fl_Button( 765, 226, 160, 26, "清空附件" );
-    m_ClearAttachmentsButton->callback( ClearCB, this );
-    m_ClearAttachmentsButton->deactivate();
+        Fl_Box* model_label = new Fl_Box( 630, 110, 40, 24, "模型:" );
+        model_label->align( FL_ALIGN_RIGHT | FL_ALIGN_INSIDE );
+        m_ModelChoice = new Fl_Input_Choice( 674, 110, 360, 24 );
+        m_ModelChoice->callback( ModelCB, this );
 
-    // Uploaded .vsp3 case acts as the baseline for "modify / optimize".
-    m_UploadCaseButton = new Fl_Button( 15, 258, 125, 26, "上传案例…" );
-    m_UploadCaseButton->callback( UploadCaseCB, this );
-    m_UploadCaseButton->tooltip( "上传 .vsp3 案例，AI 将基于该案例按设计需求进行修改或优化" );
-    m_CaseOutput = new Fl_Output( 150, 258, 605, 26 );
-    m_CaseOutput->value( "未上传案例（可选：.vsp3；作为修改/优化基线）" );
-    m_CaseOutput->tooltip( "上传的 .vsp3 案例路径；将作为设计/GA 优化的基线" );
-    m_ClearCaseButton = new Fl_Button( 765, 258, 160, 26, "清空案例" );
-    m_ClearCaseButton->callback( ClearCaseCB, this );
-    m_ClearCaseButton->deactivate();
+        // Prompt
+        m_PromptLabel = new Fl_Box( 24, 144, 870, 20, kDomainPresets[0].prompt_hint );
+        m_PromptLabel->align( FL_ALIGN_LEFT | FL_ALIGN_INSIDE );
+        m_FillExampleButton = new Fl_Button( 904, 140, 130, 24, "填入示例需求" );
+        m_FillExampleButton->callback( FillExampleCB, this );
+        m_FillExampleButton->tooltip( "按当前设计领域填入一条推荐自然语言示例" );
 
-    m_StatusBox = new Fl_Box( 15, 290, 910, 22, "就绪。填写 API Key 后可获取模型列表；留空则使用离线内置设计模式。" );
+        m_PromptInput = new Fl_Multiline_Input( 24, 168, 1010, 190 );
+        m_PromptInput->wrap( 1 );
+        m_PromptInput->value( kDomainPresets[0].example_prompt );
+
+        // Upload row: technical documents + custom .dat airfoils
+        m_UploadButton = new Fl_Button( 24, 366, 132, 26, "上传文档/翼型…" );
+        m_UploadButton->callback( UploadCB, this );
+        m_UploadButton->tooltip( "上传 Word/PDF/Excel/TXT 技术资料，或 .dat 翼型坐标文件（供翼型/螺旋桨/整机正向与 AI 共用）" );
+        m_AttachmentOutput = new Fl_Output( 162, 366, 720, 26 );
+        m_AttachmentOutput->value( "未上传文档（可选：Word/PDF/Excel/TXT 技术资料或 .dat 翼型文件）" );
+        m_AttachmentOutput->tooltip( "选中的文档或 .dat 翼型路径；解析由 AI 后端完成" );
+        m_ClearAttachmentsButton = new Fl_Button( 888, 366, 146, 26, "清空附件" );
+        m_ClearAttachmentsButton->callback( ClearCB, this );
+        m_ClearAttachmentsButton->deactivate();
+
+        // Uploaded .vsp3 case
+        m_UploadCaseButton = new Fl_Button( 24, 398, 132, 26, "上传案例…" );
+        m_UploadCaseButton->callback( UploadCaseCB, this );
+        m_UploadCaseButton->tooltip( "上传 .vsp3 案例：整机模式下作为修改/优化基线；螺旋桨/翼型模式下支持自动挂载或替换机翼翼型" );
+        m_CaseOutput = new Fl_Output( 162, 398, 720, 26 );
+        m_CaseOutput->value( "未上传案例（可选：.vsp3；修改基线 / 螺旋桨挂载目标 / 翼型替换目标）" );
+        m_CaseOutput->tooltip( "上传的 .vsp3 案例路径" );
+        m_ClearCaseButton = new Fl_Button( 888, 398, 146, 26, "清空案例" );
+        m_ClearCaseButton->callback( ClearCaseCB, this );
+        m_ClearCaseButton->deactivate();
+
+        Fl_Box* ai_tip = new Fl_Box( 24, 430, 1010, 44,
+            "提示：自然语言模式支持 DeepSeek / GLM / Kimi / GPT 及离线规则推理；如需直接通过参数表单、滑块、翼型库与实时 2D 预览进行参数化建模与计算，"
+            "请直接点击上方右侧“正向设计（参数化）”标签页（原生内嵌，无需打开网页）。" );
+        ai_tip->labelsize( 11 );
+        ai_tip->align( FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP );
+        ai_tip->labelcolor( fl_rgb_color( 71, 85, 105 ) );
+    }
+    m_AITabGroup->end();
+
+    // === 标签页 2：嵌入式参数化正向设计（整机 / 螺旋桨 / 翼型三领域原生内嵌） ===
+    m_ForwardTabGroup = new Fl_Group( 14, 66, 1032, 418, "  整机正向设计（参数化）  " );
+    m_ForwardTabGroup->labelfont( FL_HELVETICA_BOLD );
+    m_ForwardTabGroup->labelsize( 12 );
+    {
+        AIForwardCallbacks cbs;
+        cbs.on_quick_model = [this]()
+        {
+            StartDesign( false, false, true );
+        };
+        cbs.on_prop_generate_animation = [this]()
+        {
+            StartDesign( false, false, false, false, true );
+        };
+        cbs.on_sync_prompt = [this]( const std::string& prompt_text )
+        {
+            if ( m_PromptInput )
+            {
+                m_PromptInput->value( prompt_text.c_str() );
+                m_PromptInput->position( 0 );
+            }
+            SwitchToTab( "ai" );
+            SetStatus( "已将当前正向设计参数同步为自然语言需求，可直接运行 AI 深入优化。", false );
+        };
+        cbs.on_status = [this]( const std::string& msg, bool err )
+        {
+            SetStatus( msg, err );
+        };
+        cbs.resolve_ai_dir = [this]()
+        {
+            return ResolveAIDir();
+        };
+        m_ForwardHost = new AIForwardHost( 16, 68, 1028, 414, std::move( cbs ) );
+        m_ForwardTabGroup->resizable( m_ForwardHost );
+    }
+    m_ForwardTabGroup->end();
+
+    // === 标签页 3：嵌入式整机动稳定性与操纵性（原生 FLTK，零网页弹窗） ===
+    m_DynamicsTabGroup = new Fl_Group( 14, 66, 1032, 418, "  动稳定性与操纵性  " );
+    m_DynamicsTabGroup->labelfont( FL_HELVETICA_BOLD );
+    m_DynamicsTabGroup->labelsize( 12 );
+    {
+        AIForwardCallbacks dcbs;
+        dcbs.on_dynamics_hf_solve = [this]()
+        {
+            StartDesign( false, false, false, true );
+        };
+        dcbs.on_status = [this]( const std::string& msg, bool err )
+        {
+            SetStatus( msg, err );
+        };
+        dcbs.resolve_ai_dir = [this]()
+        {
+            return ResolveAIDir();
+        };
+        m_DynamicsPanel = new AircraftDynamicsPanel( 16, 68, 1028, 414, std::move( dcbs ) );
+        m_DynamicsTabGroup->resizable( m_DynamicsPanel );
+        if ( m_ForwardHost )
+        {
+            m_DynamicsPanel->SyncFromAircraft( m_ForwardHost->GetAircraftSnapshot(), true );
+        }
+    }
+    m_DynamicsTabGroup->end();
+
+    m_MainTabs->end();
+    m_MainTabs->value( m_AITabGroup );
+
+    // ---- 共享底部区域：状态条 + 实时日志 + 统一操作按钮 ----
+    m_StatusBox = new Fl_Box( 14, 490, 1032, 22,
+                              "就绪。可在“自然语言 AI 设计”与“正向设计（参数化）”之间随时切换；正向设计无需 API Key。" );
     m_StatusBox->box( FL_ENGRAVED_BOX );
-    m_StatusBox->align( FL_ALIGN_LEFT | FL_ALIGN_INSIDE );
+    m_StatusBox->align( FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_CLIP );
     m_StatusBox->labelsize( 11 );
     m_StatusBox->labelcolor( FL_DARK_GREEN );
 
-    // Log
-    Fl_Box* log_label = new Fl_Box( 15, 318, 910, 20, "运行日志 / 设计过程:" );
+    Fl_Box* log_label = new Fl_Box( 14, 516, 1032, 18, "运行日志 / 计算与建模过程:" );
     log_label->align( FL_ALIGN_LEFT | FL_ALIGN_INSIDE );
+    log_label->labelsize( 12 );
+
     m_LogBuffer = new Fl_Text_Buffer();
-    m_LogDisplay = new Fl_Text_Display( 15, 340, 910, 184 );
+    m_LogDisplay = new Fl_Text_Display( 14, 536, 1032, 148 );
     m_LogDisplay->buffer( m_LogBuffer );
     m_LogDisplay->wrap_mode( Fl_Text_Display::WRAP_AT_BOUNDS, 0 );
     m_LogDisplay->textfont( FL_COURIER );
     m_LogDisplay->textsize( 11 );
 
-    // Action row: Start | Genetic optimization | Import model | Stop | Report | Offline | Close
-    m_StartButton = new Fl_Return_Button( 15, 536, 110, 28, "开始设计" );
+    // Action row（略加宽主按钮避免“高保真动稳求解 ↵”与回车箭头重叠）
+    m_StartButton = new Fl_Return_Button( 14, 692, 140, 28, "开始设计" );
     m_StartButton->callback( StartCB, this );
 
-    m_GAButton = new Fl_Button( 135, 536, 140, 28, "遗传算法优化" );
+    m_GAButton = new Fl_Button( 160, 692, 120, 28, "遗传算法优化" );
     m_GAButton->callback( GACB, this );
-    m_GAButton->tooltip( "根据当前设计输入与工况，用遗传算法优化几何，输出优化后 vsp3 与 GA 报告" );
+    m_GAButton->tooltip( "在当前设计领域运行遗传算法优化（整机 VSPAERO GA / 螺旋桨 GA / 翼型 PARSEC-10 XFOIL GA）" );
 
-    m_ImportModelButton = new Fl_Button( 285, 536, 120, 28, "导入OpenVSP" );
+    m_ImportModelButton = new Fl_Button( 286, 692, 120, 28, "导入OpenVSP" );
     m_ImportModelButton->callback( ImportModelCB, this );
-    m_ImportModelButton->tooltip( "导入OpenVSP：将最近一次 AI 设计/遗传算法优化生成的模型载入当前 OpenVSP 编辑" );
+    m_ImportModelButton->tooltip( "将最近一次生成的整机/螺旋桨/翼型 .vsp3 载入当前 OpenVSP 三维主视图编辑" );
     m_ImportModelButton->deactivate();
 
-    m_StopButton = new Fl_Button( 415, 536, 80, 28, "停止" );
+    m_StopButton = new Fl_Button( 412, 692, 68, 28, "停止" );
     m_StopButton->callback( StopCB, this );
     m_StopButton->deactivate();
 
-    m_OpenButton = new Fl_Button( 505, 536, 120, 28, "打开设计报告" );
+    m_OpenButton = new Fl_Button( 486, 692, 118, 28, "打开设计报告" );
     m_OpenButton->callback( OpenCB, this );
     m_OpenButton->deactivate();
 
-    m_MCPButton = new Fl_Button( 745, 536, 75, 28, "MCP调用" );
+    m_OfflineCheck = new Fl_Check_Button( 612, 692, 94, 28, "离线模式" );
+    m_OfflineCheck->tooltip( "自然语言模式下不调用大模型，使用内置规则设计流程（无需 API Key）" );
+
+    m_MCPButton = new Fl_Button( 714, 692, 86, 28, "MCP调用" );
     m_MCPButton->callback( MCPTutorialCB, this );
     m_MCPButton->tooltip( "打开 MCP 调用提示词；复制后粘贴给 Agent / Harness" );
 
-    m_OfflineCheck = new Fl_Check_Button( 635, 536, 105, 28, "离线模式" );
-    m_OfflineCheck->tooltip( "不调用大模型，使用内置规则设计流程（无需 API Key）" );
+    m_ModifyButton = new Fl_Button( 808, 692, 126, 28, "修改当前设计" );
+    m_ModifyButton->callback( ModifyCB, this );
+    m_ModifyButton->tooltip( "第一轮设计完成后，在自然语言需求文本框填写修改要求，基于当前 vsp3 继续优化" );
+    m_ModifyButton->deactivate();
 
-    m_CloseButton = new Fl_Button( 825, 536, 100, 28, "关闭" );
+    m_CloseButton = new Fl_Button( 942, 692, 104, 28, "关闭" );
     m_CloseButton->callback( CloseCB, this );
 
-
-
-    m_ModifyButton = new Fl_Button( 15, 572, 180, 28, "修改当前设计" );
-    m_ModifyButton->callback( ModifyCB, this );
-    m_ModifyButton->tooltip( "第一轮设计完成后，在需求文本框填写修改要求，基于当前 vsp3 继续优化" );
-    m_ModifyButton->deactivate();
-    Fl_Box* footer = new Fl_Box( 205, 572, 720, 70,
-        "工作流程：读取需求/上传文档 → 调用大模型规划（或离线规则设计）→ 驱动 OpenVSP 建模 → "
-        "VSPAERO 气动计算 → 自动优化/遗传算法优化 → 按内置模板生成 Word 设计报告。\n"
-        "上传的 Word/PDF/Excel/TXT 等文档由 AI 后端解析，提取技术参数、设计输入与设备选型，"
-        "与自然语言需求共同作为设计输入。\n"
-        "“开始设计”生成基线方案；“遗传算法优化”在当前方案/工况上做 GA 优化；“导入OpenVSP”把最近一次生成的 vsp3 "
-        "导入当前 OpenVSP 编辑。" );
+    Fl_Box* footer = new Fl_Box( 14, 726, 1032, 42,
+        "多模式原生内嵌工作台：整机（5类布局 + 滑块 + VSPAERO/GA + 动稳定性五模态/s平面/3D姿态仿真）｜ 螺旋桨（3类桨型/19翼型/共轴/14滑块/GA）｜ "
+        "翼型（1647 UIUC库/NACA4/修型与襟翼/XFOIL 6.99/PARSEC-10 GA）。\n"
+        "正向设计与动稳定性模块全部原生运行于本窗口及 OpenVSP 主视图内（不弹出网页）；附带 .vsp3 案例时可自动挂载螺旋桨或替换机翼翼型。" );
     footer->labelsize( 10 );
-    footer->align( FL_ALIGN_LEFT | FL_ALIGN_INSIDE );
+    footer->align( FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP );
 
     ApplyProvider( 0, true );
+    UpdateActionLabelsForTab();
     if ( m_PromptInput )
     {
         m_PromptInput->position( 0 );
@@ -1720,11 +2597,11 @@ void AIDesignWindow::ApplyProvider( int provider_index, bool reset_base )
             SplitComma( kProviders[provider_index].builtin_models );
         for ( const std::string& model : models )
         {
-            m_ModelChoice->add( model.c_str() );
+            AddModelMenuItem( m_ModelChoice, model );
         }
         if ( !models.empty() )
         {
-            m_ModelChoice->value( 0 );
+            m_ModelChoice->value( models.front().c_str() );
         }
     }
 }
@@ -1818,44 +2695,43 @@ std::string AIDesignWindow::ResolvePython() const
         }
     }
 
-    // 3) Known 3.13 installations. 3.12 is kept as a candidate only so that the
-    //    probe can show a precise version error instead of silently using it.
-    std::vector<std::string> known;
-    std::vector<std::string> known_sources;
+    // 3) Known 3.13 installations FIRST, then PATH entries matching 3.13,
+    //    then remaining non-3.12 PATH entries, and only fall back to 3.12
+    //    last so the probe can report a precise version mismatch error.
+    std::vector<std::string> known_313;
+    std::vector<std::string> known_312;
     const std::string local = GetEnvUtf8( "LOCALAPPDATA" );
     const std::string program_files = GetEnvUtf8( "ProgramFiles" );
     const std::string program_files_x86 = GetEnvUtf8( "ProgramFiles(x86)" );
     if ( !local.empty() )
     {
-        known.push_back( JoinPath( local, "Programs\\Python\\Python313\\python.exe" ) );
-        known_sources.push_back( "known:313" );
-        known.push_back( JoinPath( local, "Programs\\Python\\Python312\\python.exe" ) );
-        known_sources.push_back( "known:312" );
+        known_313.push_back( JoinPath( local, "Programs\\Python\\Python313\\python.exe" ) );
+        known_312.push_back( JoinPath( local, "Programs\\Python\\Python312\\python.exe" ) );
     }
     if ( !program_files.empty() )
     {
-        known.push_back( JoinPath( program_files, "Python313\\python.exe" ) );
-        known_sources.push_back( "known:313" );
-        known.push_back( JoinPath( program_files, "Python312\\python.exe" ) );
-        known_sources.push_back( "known:312" );
+        known_313.push_back( JoinPath( program_files, "Python313\\python.exe" ) );
+        known_312.push_back( JoinPath( program_files, "Python312\\python.exe" ) );
     }
     if ( !program_files_x86.empty() )
     {
-        known.push_back( JoinPath( program_files_x86, "Python313\\python.exe" ) );
-        known_sources.push_back( "known:313" );
+        known_313.push_back( JoinPath( program_files_x86, "Python313\\python.exe" ) );
     }
-    known.push_back( "C:\\Python313\\python.exe" );
-    known_sources.push_back( "known:313" );
-    for ( size_t i = 0; i < known.size(); ++i )
+    known_313.push_back( "C:\\Python313\\python.exe" );
+    for ( const std::string& p : known_313 )
     {
-        if ( consider( known[i], known_sources[i] ) )
+        if ( consider( p, "known:313" ) )
         {
-            return known[i];
+            return p;
         }
     }
 
     // 4) Scan PATH manually. SearchPathW returns the first name match without
     //    validating it, so it happily accepted the Store alias and returned 9009.
+    //    Prefer paths that look like Python 3.13 over generic/3.12 entries.
+    std::vector<std::string> path_313;
+    std::vector<std::string> path_other;
+    std::vector<std::string> path_312;
     const std::string path_env = GetEnvUtf8( "PATH" );
     size_t begin = 0;
     while ( begin <= path_env.size() )
@@ -1869,22 +2745,47 @@ std::string AIDesignWindow::ResolvePython() const
             {
                 directory = directory.substr( 1, directory.size() - 2 );
             }
-            const std::string py = JoinPath( directory, "python.exe" );
-            if ( consider( py, "path" ) )
-            {
-                return py;
-            }
-            const std::string py3 = JoinPath( directory, "python3.exe" );
-            if ( consider( py3, "path" ) )
-            {
-                return py3;
-            }
+            const std::string low_dir = NormalizePathForCompare( directory );
+            auto& bucket = ( low_dir.find( "313" ) != std::string::npos || low_dir.find( "3.13" ) != std::string::npos )
+                ? path_313
+                : ( ( low_dir.find( "312" ) != std::string::npos || low_dir.find( "3.12" ) != std::string::npos )
+                    ? path_312 : path_other );
+            bucket.push_back( JoinPath( directory, "python.exe" ) );
+            bucket.push_back( JoinPath( directory, "python3.exe" ) );
         }
         if ( end_pos == std::string::npos )
         {
             break;
         }
         begin = end_pos + 1;
+    }
+    for ( const std::string& p : path_313 )
+    {
+        if ( consider( p, "path:313" ) )
+        {
+            return p;
+        }
+    }
+    for ( const std::string& p : path_other )
+    {
+        if ( consider( p, "path" ) )
+        {
+            return p;
+        }
+    }
+    for ( const std::string& p : known_312 )
+    {
+        if ( consider( p, "known:312" ) )
+        {
+            return p;
+        }
+    }
+    for ( const std::string& p : path_312 )
+    {
+        if ( consider( p, "path:312" ) )
+        {
+            return p;
+        }
     }
     return std::string();
 }
@@ -1903,18 +2804,35 @@ std::string AIDesignWindow::MakeOutputDir() const
 {
     SYSTEMTIME st;
     GetLocalTime( &st );
-    char stamp[64];
-    std::snprintf( stamp, sizeof( stamp ), "%04d%02d%02d-%02d%02d%02d",
-                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond );
+    static std::atomic<unsigned int> s_dir_seq{ 0 };
+    const unsigned int seq = ++s_dir_seq;
+    char stamp[96];
+    std::snprintf( stamp, sizeof( stamp ), "%04d%02d%02d-%02d%02d%02d-%03d-%u",
+                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                   static_cast<int>( st.wMilliseconds ), seq );
     const std::string root = JoinPath( DocumentsDir(), "OpenVSP-R2\\designs" );
     const std::string dir = JoinPath( root, stamp );
     EnsureDirectory( dir );
     return dir;
 }
 
-std::string AIDesignWindow::BuildConfigJson( const std::string& output_dir, bool ga_mode, bool modify_mode ) const
+int AIDesignWindow::SafeProviderIndex() const
 {
-    const int provider_index = m_ProviderChoice->value();
+    int idx = m_ProviderChoice ? m_ProviderChoice->value() : 0;
+    if ( idx < 0 || idx >= kProviderCount )
+    {
+        idx = 0;
+    }
+    return idx;
+}
+
+std::string AIDesignWindow::BuildConfigJson( const std::string& output_dir, bool ga_mode,
+                                             bool modify_mode, bool forward_mode,
+                                             bool quick_model_only,
+                                             bool dynamics_mode,
+                                             bool prop_anim_mode ) const
+{
+    const int provider_index = SafeProviderIndex();
     const ProviderPreset& preset = kProviders[provider_index];
     std::string base_url = Trim( m_BaseUrlInput->value() ? m_BaseUrlInput->value() : "" );
     while ( !base_url.empty() && base_url.back() == '/' )
@@ -1923,7 +2841,29 @@ std::string AIDesignWindow::BuildConfigJson( const std::string& output_dir, bool
     }
     const std::string model = Trim( m_ModelChoice->value() ? m_ModelChoice->value() : "" );
     std::string prompt = m_PromptInput->value() ? m_PromptInput->value() : "";
-    if ( Trim( prompt ).size() < 5 && ( !m_Attachments.empty() || !m_CasePath.empty() ) )
+    std::string domain = CurrentDomainId();
+    const bool dyn_ga_baseline = ga_mode && IsDynamicsTabActive();
+    if ( dynamics_mode )
+    {
+        domain = "aircraft";
+        prompt = "整机飞行器高保真动稳定性与操纵性分析（OpenVSP + VSPAERO -stab）";
+    }
+    else if ( prop_anim_mode )
+    {
+        domain = "propeller";
+        prompt = "螺旋桨三维旋转与 BEMT 螺旋尾迹动画生成";
+    }
+    else if ( dyn_ga_baseline && m_ForwardHost )
+    {
+        domain = "aircraft";
+        prompt = "基于当前动稳定性与整机正向几何参数运行遗传算法优化（VSPAERO GA）";
+    }
+    else if ( forward_mode && m_ForwardHost )
+    {
+        domain = m_ForwardHost->ActiveForwardDomain();
+        prompt = m_ForwardHost->BuildNaturalLanguageSummary();
+    }
+    else if ( Trim( prompt ).size() < 5 && ( !m_Attachments.empty() || !m_CasePath.empty() ) )
     {
         prompt = "请根据上传的技术文档与 .vsp3 案例，提取技术参数、设计输入与设备选型，"
                  "完成飞行器总体设计、修改或优化，并进行气动分析。";
@@ -1932,9 +2872,31 @@ std::string AIDesignWindow::BuildConfigJson( const std::string& output_dir, bool
     const std::string template_path = JoinPath( JoinPath( ai_dir, "templates" ),
                                                 "design_report_template.docx" );
 
+    const char* task_str = dynamics_mode ? "dynamics"
+                         : ( ga_mode ? "ga"
+                         : ( modify_mode ? "modify"
+                         : ( ( forward_mode || prop_anim_mode ) ? "forward" : "design" ) ) );
+
     std::ostringstream stream;
     stream << "{\n";
-    stream << "  \"task\": \"" << ( ga_mode ? "ga" : ( modify_mode ? "modify" : "design" ) ) << "\",\n";
+    stream << "  \"task\": \"" << task_str << "\",\n";
+    stream << "  \"domain\": \"" << JsonEscape( domain ) << "\",\n";
+    if ( ( dynamics_mode || dyn_ga_baseline ) && m_ForwardHost )
+    {
+        stream << "  \"forward_params\": " << m_ForwardHost->BuildAircraftForwardParamsJson( false ) << ",\n";
+        if ( m_DynamicsPanel )
+        {
+            stream << "  \"dynamics_params\": " << m_DynamicsPanel->BuildDynamicsParamsJson() << ",\n";
+        }
+    }
+    else if ( ( forward_mode || prop_anim_mode ) && m_ForwardHost )
+    {
+        stream << "  \"forward_params\": " << m_ForwardHost->BuildForwardParamsJson( quick_model_only, prop_anim_mode ) << ",\n";
+        if ( m_DynamicsPanel && domain == "aircraft" )
+        {
+            stream << "  \"dynamics_params\": " << m_DynamicsPanel->BuildDynamicsParamsJson() << ",\n";
+        }
+    }
     if ( modify_mode )
     {
         stream << "  \"modify\": true,\n";
@@ -1947,11 +2909,14 @@ std::string AIDesignWindow::BuildConfigJson( const std::string& output_dir, bool
     {
         stream << "  \"ga\": { \"population\": 8, \"generations\": 4, "
                   "\"time_budget_s\": 300, \"objective\": \"max_ld\" },\n";
-        const std::string seed = ( !m_CasePath.empty() && FileExists( m_CasePath ) )
-                                     ? m_CasePath : m_LastModelPath;
-        if ( !seed.empty() && FileExists( seed ) )
+        if ( !forward_mode )
         {
-            stream << "  \"seed_model\": \"" << JsonEscape( seed ) << "\",\n";
+            const std::string seed = ( !m_CasePath.empty() && FileExists( m_CasePath ) )
+                                         ? m_CasePath : m_LastModelPath;
+            if ( !seed.empty() && FileExists( seed ) )
+            {
+                stream << "  \"seed_model\": \"" << JsonEscape( seed ) << "\",\n";
+            }
         }
     }
     stream << "  \"provider\": \"" << JsonEscape( preset.id ) << "\",\n";
@@ -1980,7 +2945,7 @@ std::string AIDesignWindow::BuildConfigJson( const std::string& output_dir, bool
     }
     stream << "  \"output_dir\": \"" << JsonEscape( output_dir ) << "\",\n";
     stream << "  \"report_template\": \"" << JsonEscape( template_path ) << "\",\n";
-    stream << "  \"mode\": \"auto\",\n";
+    stream << "  \"mode\": \"" << ( ( forward_mode || dynamics_mode || prop_anim_mode ) ? "offline" : "auto" ) << "\",\n";
     stream << "  \"max_iterations\": 4,\n";
     stream << "  \"ui\": \"openvsp-r2\"\n";
     stream << "}\n";
@@ -1992,85 +2957,189 @@ void AIDesignWindow::FetchModels()
     const std::string base_url = Trim( m_BaseUrlInput->value() ? m_BaseUrlInput->value() : "" );
     if ( base_url.empty() )
     {
-        fl_alert( "请先填写请求地址（example: https://api.deepseek.com/v1）。" );
+        fl_alert( "请先填写请求地址（例如: https://api.deepseek.com）。" );
         return;
     }
-    const std::string key = m_ApiKeyInput->value() ? m_ApiKeyInput->value() : "";
-    SetStatus( "正在获取模型列表...", false );
-    Fl::check();
-
-    std::string body;
-    std::string error;
-    const std::string url = ( base_url.back() == '/' ? base_url : base_url + "/" ) + "models";
-    if ( !HttpGetText( url, key, body, error ) )
+    if ( m_FetchRunning.load() )
     {
-        const int provider_index = m_ProviderChoice->value();
-        const std::vector<std::string> builtin =
-            SplitComma( ( provider_index >= 0 && provider_index < kProviderCount )
-                            ? kProviders[provider_index].builtin_models : "" );
-        if ( !builtin.empty() )
+        SetStatus( "正在后台获取模型列表，请稍候...", false );
+        return;
+    }
+    if ( m_FetchThread.joinable() )
+    {
+        m_FetchThread.join();
+    }
+    std::string key = m_ApiKeyInput->value() ? m_ApiKeyInput->value() : "";
+    const int provider_index = SafeProviderIndex();
+    const uint64_t gen = ++m_FetchGen;
+    const std::string python = ResolvePython();
+    const std::string agent = ResolveAgentScript();
+    const std::string ai_dir = ResolveAIDir();
+    m_FetchRunning = true;
+    if ( m_FetchButton )
+    {
+        m_FetchButton->deactivate();
+    }
+    SetStatus( "正在后台获取模型列表...", false );
+
+    try
+    {
+        m_FetchThread = std::thread( [this, base_url, key, provider_index, gen, python, agent, ai_dir]() mutable
         {
-            m_ModelChoice->clear();
-            for ( const std::string& id : builtin )
+            auto* msg = new FetchModelsMessage();
+            msg->gen = gen;
+            msg->provider_index = provider_index;
+            std::string request_json = "{\"action\":\"list_models\",\"base_url\":\""
+                + JsonEscape( base_url ) + "\",\"api_key\":\"" + JsonEscape( key )
+                + "\",\"timeout\":15}";
+            WipeString( key );
+            std::string body;
+            std::string error;
+            if ( RunProviderRpc( python, agent, ai_dir, request_json, 22000, body, error, &m_CancelRpc ) )
             {
-                m_ModelChoice->add( id.c_str() );
+                msg->ok = true;
+                msg->ids = ExtractModelIds( body );
+                if ( msg->ids.empty() )
+                {
+                    msg->body_preview = body.substr( 0, 500 );
+                }
             }
-            m_ModelChoice->value( 0 );
-            SetStatus( "获取模型列表失败，已使用内置清单（可手动输入模型 ID）：" + error, true );
-            AppendLog( "[error] " + error );
-            AppendLog( "[status] 内置模型清单: " + std::to_string( builtin.size() ) + " 个" );
-            return;
-        }
-        SetStatus( "获取模型失败：" + error, true );
-        AppendLog( "[error] " + error );
-        return;
-    }
-
-    const std::vector<std::string> ids = ExtractModelIds( body );
-    if ( ids.empty() )
-    {
-        const int provider_index = m_ProviderChoice->value();
-        const std::vector<std::string> builtin =
-            SplitComma( ( provider_index >= 0 && provider_index < kProviderCount )
-                            ? kProviders[provider_index].builtin_models : "" );
-        if ( !builtin.empty() )
-        {
-            m_ModelChoice->clear();
-            for ( const std::string& id : builtin )
+            else
             {
-                m_ModelChoice->add( id.c_str() );
+                msg->ok = false;
+                msg->error = error;
             }
-            m_ModelChoice->value( 0 );
-            SetStatus( "未解析到模型 id，已使用内置清单（可手动输入模型 ID）。", true );
-            return;
-        }
-        SetStatus( "服务器返回成功，但未解析到模型 id。", true );
-        AppendLog( "[error] /models 响应: " + body.substr( 0, 500 ) );
-        return;
+            m_FetchRunning = false;
+            if ( Fl::awake( PostFetchCB, msg ) != 0 )
+            {
+                delete msg;
+            }
+        } );
     }
-
-    m_ModelChoice->clear();
-    for ( const std::string& id : ids )
+    catch ( const std::exception& e )
     {
-        m_ModelChoice->add( id.c_str() );
+        m_FetchRunning = false;
+        if ( m_FetchButton ) m_FetchButton->activate();
+        SetStatus( std::string( "启动获取模型列表线程失败: " ) + e.what(), true );
     }
-    m_ModelChoice->value( 0 );
-
-    const std::string provider_label = kProviders[m_ProviderChoice->value()].label;
-    SetStatus( "已获取 " + std::to_string( ids.size() ) + " 个模型（" + provider_label + "）。", false );
-    AppendLog( "[status] 模型列表: " + std::to_string( ids.size() ) + " 个" );
-    for ( size_t i = 0; i < ids.size() && i < 12; ++i )
-    {
-        AppendLog( "  · " + ids[i] );
-    }
+    WipeString( key );
 }
 
-void AIDesignWindow::StartDesign( bool ga_mode, bool modify_mode )
+void AIDesignWindow::PostFetchCB( void* data )
+{
+    FetchModelsMessage* msg = static_cast<FetchModelsMessage*>( data );
+    if ( !msg )
+    {
+        return;
+    }
+    if ( g_AIDesignWindow )
+    {
+        if ( g_AIDesignWindow->m_FetchButton && !g_AIDesignWindow->m_FetchRunning.load() )
+        {
+            g_AIDesignWindow->m_FetchButton->activate();
+        }
+        if ( msg->gen != g_AIDesignWindow->m_FetchGen.load() ||
+             msg->provider_index != g_AIDesignWindow->SafeProviderIndex() )
+        {
+            delete msg;
+            return;
+        }
+        const int idx = ( msg->provider_index >= 0 && msg->provider_index < kProviderCount )
+                            ? msg->provider_index : g_AIDesignWindow->SafeProviderIndex();
+        const std::string id_key = kProviders[idx].id;
+        std::string keep_model = g_AIDesignWindow->m_ModelChoice && g_AIDesignWindow->m_ModelChoice->value()
+                                     ? Trim( g_AIDesignWindow->m_ModelChoice->value() ) : "";
+        if ( keep_model.empty() )
+        {
+            const auto it = g_AIDesignWindow->m_ProviderModels.find( id_key );
+            if ( it != g_AIDesignWindow->m_ProviderModels.end() )
+            {
+                keep_model = Trim( it->second );
+            }
+        }
+        auto populate_models = [&]( const std::vector<std::string>& list )
+        {
+            g_AIDesignWindow->m_ModelChoice->clear();
+            bool found = false;
+            for ( const std::string& item : list )
+            {
+                AddModelMenuItem( g_AIDesignWindow->m_ModelChoice, item );
+                if ( !keep_model.empty() && item == keep_model )
+                {
+                    found = true;
+                }
+            }
+            if ( !keep_model.empty() )
+            {
+                if ( !found )
+                {
+                    AddModelMenuItem( g_AIDesignWindow->m_ModelChoice, keep_model );
+                }
+                g_AIDesignWindow->m_ModelChoice->value( keep_model.c_str() );
+            }
+            else if ( !list.empty() )
+            {
+                g_AIDesignWindow->m_ModelChoice->value( list.front().c_str() );
+            }
+            g_AIDesignWindow->m_ModelChoice->update_menubutton();
+        };
+
+        const std::vector<std::string> builtin = SplitComma( kProviders[idx].builtin_models );
+        if ( !msg->ok )
+        {
+            if ( !builtin.empty() )
+            {
+                populate_models( builtin );
+                g_AIDesignWindow->SetStatus(
+                    "获取模型列表失败，已使用内置清单（可手动输入模型 ID）：" + msg->error, true );
+                g_AIDesignWindow->AppendLog( "[error] " + msg->error );
+                g_AIDesignWindow->AppendLog( "[status] 内置模型清单: " + std::to_string( builtin.size() ) + " 个" );
+            }
+            else
+            {
+                g_AIDesignWindow->SetStatus( "获取模型失败：" + msg->error, true );
+                g_AIDesignWindow->AppendLog( "[error] " + msg->error );
+            }
+        }
+        else if ( msg->ids.empty() )
+        {
+            if ( !builtin.empty() )
+            {
+                populate_models( builtin );
+                g_AIDesignWindow->SetStatus( "未解析到模型 id，已使用内置清单（可手动输入模型 ID）。", true );
+            }
+            else
+            {
+                g_AIDesignWindow->SetStatus( "服务器返回成功，但未解析到模型 id。", true );
+                g_AIDesignWindow->AppendLog( "[error] /models 响应: " + msg->body_preview );
+            }
+        }
+        else
+        {
+            populate_models( msg->ids );
+            const std::string provider_label = kProviders[idx].label;
+            g_AIDesignWindow->SetStatus(
+                "已获取 " + std::to_string( msg->ids.size() ) + " 个模型（" + provider_label + "）。", false );
+            g_AIDesignWindow->AppendLog( "[status] 模型列表: " + std::to_string( msg->ids.size() ) + " 个" );
+            for ( size_t i = 0; i < msg->ids.size() && i < 12; ++i )
+            {
+                g_AIDesignWindow->AppendLog( "  · " + msg->ids[i] );
+            }
+        }
+    }
+    delete msg;
+}
+
+void AIDesignWindow::StartDesign( bool ga_mode, bool modify_mode, bool quick_model_only,
+                                  bool dynamics_mode, bool prop_anim_mode )
 {
     if ( m_Running.load() )
     {
         return;
     }
+    const bool on_dyn_tab = IsDynamicsTabActive();
+    const bool dyn_mode = ( dynamics_mode || on_dyn_tab ) && !ga_mode && !modify_mode && !quick_model_only && !prop_anim_mode;
+    const bool forward_mode = !dyn_mode && ( prop_anim_mode || quick_model_only || IsForwardTabActive() || ( ga_mode && on_dyn_tab ) ) && !modify_mode;
     const std::string python = ResolvePython();
     const std::string agent = ResolveAgentScript();
     const std::string ai_dir = ResolveAIDir();
@@ -2111,7 +3180,7 @@ void AIDesignWindow::StartDesign( bool ga_mode, bool modify_mode )
         SetStatus( "正在检查 Python 3.13 和 AI 依赖...", false );
         AppendLog( "[status] 检查 Python 运行时: " + python
                    + ( g_PythonSource.empty() ? "" : "（来源: " + g_PythonSource + "）" ) );
-        const std::string probe_error = ProbePython( python, ai_dir );
+        const std::string probe_error = ProbePython( python, agent, ai_dir );
         if ( !probe_error.empty() )
         {
             g_PythonProbePassed = false;
@@ -2141,18 +3210,23 @@ void AIDesignWindow::StartDesign( bool ga_mode, bool modify_mode )
         }
     }
 
-    const char* prompt = m_PromptInput->value();
-    if ( ( !prompt || std::strlen( prompt ) < 5 )
-         && m_Attachments.empty() && m_CasePath.empty() )
+    if ( !forward_mode && !dyn_mode )
     {
-        fl_alert( "请填写设计需求描述，或上传技术文档/.vsp3 案例。" );
-        return;
+        const char* prompt = m_PromptInput->value();
+        if ( ( !prompt || std::strlen( prompt ) < 5 )
+             && m_Attachments.empty() && m_CasePath.empty() )
+        {
+            fl_alert( "请填写设计需求描述，或上传技术文档/.vsp3 案例。" );
+            return;
+        }
     }
 
     const std::string key = m_ApiKeyInput->value() ? m_ApiKeyInput->value() : "";
     const bool force_offline = m_OfflineCheck && m_OfflineCheck->value();
-    const bool offline = ga_mode || key.empty() || force_offline;
-    if ( key.empty() && !force_offline && !ga_mode )
+    const bool missing_key = key.empty() &&
+        !( CurrentProviderId() == "custom" && IsLoopbackModelUrl( GetBaseUrl() ) );
+    const bool offline = dyn_mode || forward_mode || ga_mode || missing_key || force_offline;
+    if ( !dyn_mode && !forward_mode && missing_key && !force_offline && !ga_mode )
     {
         const int choice = fl_choice( "未填写 API Key：将使用离线内置设计流程（不调用大模型），是否继续？",
                                       "取消", "离线运行", nullptr );
@@ -2163,10 +3237,14 @@ void AIDesignWindow::StartDesign( bool ga_mode, bool modify_mode )
     }
 
     StoreCurrentConfig( false );
-    SaveSettings();
+    if ( m_ConfigDirty )
+    {
+        SaveSettings();
+    }
     m_OutputDir = MakeOutputDir();
     const std::string config_path = JoinPath( m_OutputDir, "ai_job.json" );
-    const std::string config = BuildConfigJson( m_OutputDir, ga_mode, modify_mode );
+    const std::string config = BuildConfigJson( m_OutputDir, ga_mode, modify_mode,
+                                                forward_mode, quick_model_only, dyn_mode, prop_anim_mode );
     std::ofstream out( Widen( config_path ), std::ios::binary );
     if ( !out )
     {
@@ -2174,7 +3252,14 @@ void AIDesignWindow::StartDesign( bool ga_mode, bool modify_mode )
         return;
     }
     out.write( config.data(), static_cast<std::streamsize>( config.size() ) );
+    out.flush();
+    const bool write_ok = out.good();
     out.close();
+    if ( !write_ok || out.fail() )
+    {
+        fl_alert( "写入任务配置文件失败（磁盘可能已满或无写入权限）。" );
+        return;
+    }
 
     std::wstring command = Widen( python );
     command = L"\"" + command + L"\" \"" + Widen( agent ) + L"\" --config \"" +
@@ -2183,16 +3268,27 @@ void AIDesignWindow::StartDesign( bool ga_mode, bool modify_mode )
     {
         command += L" --offline";
     }
+    if ( dyn_mode )
+    {
+        command += L" --dynamics";
+    }
+    else if ( forward_mode && !ga_mode )
+    {
+        command += L" --forward";
+    }
 
     std::string error;
-    if ( !StartProcess( Narrow( command ), m_OutputDir, error ) )
+    if ( !StartProcess( python, Narrow( command ), m_OutputDir, offline, error ) )
     {
-        fl_alert( "启动 AI 设计进程失败：\n%s", error.c_str() );
+        fl_alert( "启动设计进程失败：\n%s", error.c_str() );
         return;
     }
 
     m_ReportPath.clear();
-    m_LastTask = ga_mode ? "ga" : ( modify_mode ? "modify" : "design" );
+    m_AutoImportOnFinish = quick_model_only;
+    m_LastTask = prop_anim_mode ? "prop_anim"
+               : ( dyn_mode ? "dynamics"
+               : ( ga_mode ? "ga" : ( modify_mode ? "modify" : ( forward_mode ? "forward" : "design" ) ) ) );
     m_LogBuffer->text( "" );
     m_OpenButton->deactivate();
     m_StartButton->deactivate();
@@ -2200,12 +3296,18 @@ void AIDesignWindow::StartDesign( bool ga_mode, bool modify_mode )
     if ( m_ModifyButton ) m_ModifyButton->deactivate();
     m_ImportModelButton->deactivate();
     m_StopButton->activate();
-    m_Running = true;
-    m_StopRequested = false;
-    SetStatus( ( ga_mode ? "遗传算法优化运行中... 输出目录: " : "AI 设计运行中... 输出目录: " )
-               + m_OutputDir, false );
-    AppendLog( ga_mode ? "[status] 启动遗传算法优化（GA）"
-                       : "[status] 启动 AI 设计后端" );
+    const char* run_msg = prop_anim_mode ? "螺旋桨 3D 旋转与 BEMT 尾迹动画生成中（完成后自动打开内置播放器）... 输出目录: "
+                        : ( dyn_mode ? "高保真 VSPAERO 动稳定性求解中（完成后自动回填五模态与曲线）... 输出目录: "
+                        : ( ga_mode ? "遗传算法优化运行中... 输出目录: "
+                        : ( quick_model_only ? "正向快速建模中（完成后自动载入 OpenVSP 3D 视图）... 输出目录: "
+                        : ( forward_mode ? "参数化正向计算运行中... 输出目录: "
+                                         : "AI 设计运行中... 输出目录: " ) ) ) );
+    SetStatus( std::string( run_msg ) + m_OutputDir, false );
+    AppendLog( prop_anim_mode ? "[status] 启动螺旋桨 3D 旋转与螺旋尾迹动画生成（MP4 + GIF + 原生帧序列）"
+             : ( dyn_mode ? "[status] 启动高保真 VSPAERO -stab 动稳定性与操纵性后端"
+             : ( ga_mode ? "[status] 启动遗传算法优化（GA）"
+             : ( forward_mode ? "[status] 启动嵌入式参数化正向设计后端"
+                              : "[status] 启动 AI 设计后端" ) ) ) );
     if ( !m_Attachments.empty() )
     {
         AppendLog( "[status] 上传文档 " + std::to_string( m_Attachments.size() )
@@ -2234,7 +3336,8 @@ void AIDesignWindow::StartDesign( bool ga_mode, bool modify_mode )
     }
 }
 
-bool AIDesignWindow::StartProcess( const std::string& command, const std::string& work_dir,
+bool AIDesignWindow::StartProcess( const std::string& exe_path, const std::string& command,
+                                   const std::string& work_dir, bool offline_mode,
                                    std::string& error )
 {
     error.clear();
@@ -2253,25 +3356,45 @@ bool AIDesignWindow::StartProcess( const std::string& command, const std::string
     }
     SetHandleInformation( read_pipe, HANDLE_FLAG_INHERIT, 0 );
 
-    STARTUPINFOW startup;
-    std::memset( &startup, 0, sizeof( startup ) );
-    startup.cb = sizeof( startup );
-    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE;
-    startup.hStdOutput = write_pipe;
-    startup.hStdError = write_pipe;
-    startup.hStdInput = GetStdHandle( STD_INPUT_HANDLE );
+    HANDLE stdin_read = nullptr;
+    HANDLE stdin_write = nullptr;
+    if ( !CreatePipe( &stdin_read, &stdin_write, &attributes, 0 ) )
+    {
+        CloseHandle( read_pipe );
+        CloseHandle( write_pipe );
+        error = "创建标准输入管道失败。";
+        return false;
+    }
+    SetHandleInformation( stdin_write, HANDLE_FLAG_INHERIT, 0 );
 
     PROCESS_INFORMATION process;
     std::memset( &process, 0, sizeof( process ) );
 
-    SetEnvironmentVariableW( L"PYTHONIOENCODING", L"utf-8" );
-    SetEnvironmentVariableW( L"PYTHONUTF8", L"1" );
-    const std::string api_key = m_ApiKeyInput->value() ? m_ApiKeyInput->value() : "";
-    SetEnvironmentVariableW( L"OPENVSP_AI_API_KEY",
-                             api_key.empty() ? nullptr : Widen( api_key ).c_str() );
-    SetEnvironmentVariableW( L"OPENVSP_AI_DIR", Widen( ResolveAIDir() ).c_str() );
-    SetEnvironmentVariableW( L"OPENVSP_R2_ROOT", Widen( JoinPath( ResolveAIDir(), ".." ) ).c_str() );
+    // 使用独立 Unicode 环境块向子进程传递配置与临时 API Key，不修改 vsp.exe 父进程环境块，
+    // 并在 CreateProcessW 返回后立即使用 SecureZeroMemory 擦除明文副本。
+    std::string api_key = ( !offline_mode && m_ApiKeyInput && m_ApiKeyInput->value() )
+                              ? m_ApiKeyInput->value() : "";
+    const std::string ai_dir = ResolveAIDir();
+    std::vector<std::pair<std::wstring, std::wstring>> env_overrides = {
+        { L"PYTHONIOENCODING", L"utf-8" },
+        { L"PYTHONUTF8", L"1" },
+    };
+    if ( !ai_dir.empty() )
+    {
+        env_overrides.emplace_back( L"OPENVSP_AI_DIR", Widen( ai_dir ) );
+        env_overrides.emplace_back( L"OPENVSP_R2_ROOT", Widen( JoinPath( ai_dir, ".." ) ) );
+    }
+    std::vector<std::wstring> env_unset;
+    if ( !api_key.empty() )
+    {
+        env_overrides.emplace_back( L"OPENVSP_AI_API_KEY", Widen( api_key ) );
+        WipeString( api_key );
+    }
+    else
+    {
+        env_unset.push_back( L"OPENVSP_AI_API_KEY" );
+    }
+
     std::string app_dir;
     try
     {
@@ -2287,53 +3410,187 @@ bool AIDesignWindow::StartProcess( const std::string& command, const std::string
          && FileExists( JoinPath( app_dir, "vspaero.exe" ) )
          && FileExists( JoinPath( app_dir, "python\\openvsp\\openvsp\\_vsp.pyd" ) ) )
     {
-        SetEnvironmentVariableW( L"OPENVSP_ROOT", Widen( app_dir ).c_str() );
+        env_overrides.emplace_back( L"OPENVSP_ROOT", Widen( app_dir ) );
     }
 
+    std::vector<wchar_t> env_block = BuildChildEnvironmentBlock( env_overrides, env_unset );
+    for ( auto& kv : env_overrides )
+    {
+        if ( !kv.second.empty() )
+        {
+            SecureZeroMemory( &kv.second[0], kv.second.size() * sizeof( wchar_t ) );
+        }
+    }
+
+    const std::wstring wide_exe = Widen( exe_path );
     std::wstring command_line = Widen( command );
     std::vector<wchar_t> command_buffer( command_line.begin(), command_line.end() );
     command_buffer.push_back( L'\0' );
 
+    // 使用 Win32 Job Object + PROC_THREAD_ATTRIBUTE_JOB_LIST 在内核创建进程时直接绑定进程树，
+    // 避免使用 CREATE_SUSPENDED + ResumeThread 挂起恢复线程模式。
+    HANDLE job = CreateJobObjectW( nullptr, nullptr );
+    if ( job )
+    {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject( job, JobObjectExtendedLimitInformation, &jeli, sizeof( jeli ) );
+    }
+
+    STARTUPINFOEXW startup_ex;
+    std::memset( &startup_ex, 0, sizeof( startup_ex ) );
+    startup_ex.StartupInfo.cb = sizeof( STARTUPINFOEXW );
+    startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup_ex.StartupInfo.hStdOutput = write_pipe;
+    startup_ex.StartupInfo.hStdError = write_pipe;
+    startup_ex.StartupInfo.hStdInput = stdin_read;
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList( nullptr, 1, 0, &attr_size );
+    std::vector<unsigned char> attr_buf( attr_size > 0 ? attr_size : 1, 0 );
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>( attr_buf.data() );
+    bool attr_initialized = false;
+    bool job_bound_in_attr = false;
+    if ( job && attr_size > 0
+         && InitializeProcThreadAttributeList( attr_list, 1, 0, &attr_size ) )
+    {
+        attr_initialized = true;
+        if ( UpdateProcThreadAttribute( attr_list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                        &job, sizeof( HANDLE ), nullptr, nullptr ) )
+        {
+            startup_ex.lpAttributeList = attr_list;
+            job_bound_in_attr = true;
+        }
+    }
+
     const std::wstring work_dir_wide = Widen( work_dir );
-    const BOOL ok = CreateProcessW( nullptr, command_buffer.data(), nullptr, nullptr, TRUE,
-                                    CREATE_NO_WINDOW, nullptr,
-                                    work_dir_wide.empty() ? nullptr : work_dir_wide.c_str(),
-                                    &startup, &process );
+    DWORD create_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    LPSTARTUPINFOW startup_ptr = &startup_ex.StartupInfo;
+    if ( job_bound_in_attr )
+    {
+        create_flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
+    else
+    {
+        startup_ex.StartupInfo.cb = sizeof( STARTUPINFOW );
+    }
+
+    const BOOL ok = CreateProcessW(
+        wide_exe.empty() ? nullptr : wide_exe.c_str(),
+        command_buffer.data(), nullptr, nullptr, TRUE,
+        create_flags, env_block.data(),
+        work_dir_wide.empty() ? nullptr : work_dir_wide.c_str(),
+        startup_ptr, &process );
+
+    if ( !env_block.empty() )
+    {
+        SecureZeroMemory( env_block.data(), env_block.size() * sizeof( wchar_t ) );
+    }
+    if ( attr_initialized )
+    {
+        DeleteProcThreadAttributeList( attr_list );
+    }
     CloseHandle( write_pipe );
+    CloseHandle( stdin_read );
+    CloseHandle( stdin_write );
+
     if ( !ok )
     {
-        CloseHandle( read_pipe );
         const DWORD last = GetLastError();
+        if ( job )
+        {
+            CloseHandle( job );
+        }
+        CloseHandle( read_pipe );
         error = "CreateProcess failed, error " + std::to_string( last ) + "。";
         return false;
     }
 
+    if ( job && !job_bound_in_attr )
+    {
+        if ( !AssignProcessToJobObject( job, process.hProcess ) )
+        {
+            CloseHandle( job );
+            job = nullptr;
+        }
+    }
     CloseHandle( process.hThread );
-    m_ProcessHandle = process.hProcess;
-    m_ProcessId = process.dwProcessId;
-    m_ReadPipe = read_pipe;
-    m_ReaderThread = std::thread( &AIDesignWindow::ReadProcessOutput, this );
+    {
+        std::lock_guard<std::mutex> lock( m_ProcessMutex );
+        m_ProcessHandle = process.hProcess;
+        m_JobHandle = job;
+        m_ProcessId = process.dwProcessId;
+        m_ReadPipe = read_pipe;
+    }
+    m_Running = true;
+    m_StopRequested = false;
+    m_FinishPending = false;
+    m_PendingExitCode = 0;
+    try
+    {
+        m_ReaderThread = std::thread( &AIDesignWindow::ReadProcessOutput, this );
+    }
+    catch ( const std::exception& e )
+    {
+        m_Running = false;
+        m_FinishPending = false;
+        {
+            std::lock_guard<std::mutex> lock( m_ProcessMutex );
+            if ( m_JobHandle )
+            {
+                TerminateJobObject( static_cast<HANDLE>( m_JobHandle ), 1 );
+                CloseHandle( static_cast<HANDLE>( m_JobHandle ) );
+                m_JobHandle = nullptr;
+            }
+            else if ( m_ProcessHandle )
+            {
+                TerminateProcess( static_cast<HANDLE>( m_ProcessHandle ), 1 );
+            }
+            if ( m_ProcessHandle )
+            {
+                CloseHandle( static_cast<HANDLE>( m_ProcessHandle ) );
+                m_ProcessHandle = nullptr;
+            }
+            if ( m_ReadPipe )
+            {
+                CloseHandle( static_cast<HANDLE>( m_ReadPipe ) );
+                m_ReadPipe = nullptr;
+            }
+            m_ProcessId = 0;
+        }
+        error = std::string( "启动日志读取线程失败: " ) + e.what();
+        return false;
+    }
+    Fl::remove_timeout( FinishPollCB, this );
+    Fl::add_timeout( 0.25, FinishPollCB, this );
     return true;
 }
 
 void AIDesignWindow::ReadProcessOutput()
 {
-    HANDLE read_pipe = static_cast<HANDLE>( m_ReadPipe );
-    HANDLE process = static_cast<HANDLE>( m_ProcessHandle );
+    HANDLE read_pipe = nullptr;
+    HANDLE process = nullptr;
+    {
+        std::lock_guard<std::mutex> lock( m_ProcessMutex );
+        read_pipe = static_cast<HANDLE>( m_ReadPipe );
+        process = static_cast<HANDLE>( m_ProcessHandle );
+    }
 
     std::string pending;
     bool suppressed_thin_warning = false;
     char buffer[4096];
     DWORD received = 0;
-    while ( ReadFile( read_pipe, buffer, sizeof( buffer ), &received, nullptr ) &&
+    while ( read_pipe && ReadFile( read_pipe, buffer, sizeof( buffer ), &received, nullptr ) &&
             received > 0 )
     {
         pending.append( buffer, received );
+        size_t start = 0;
         size_t pos = std::string::npos;
-        while ( ( pos = pending.find( '\n' ) ) != std::string::npos )
+        while ( ( pos = pending.find( '\n', start ) ) != std::string::npos )
         {
-            std::string line = pending.substr( 0, pos );
-            pending.erase( 0, pos + 1 );
+            std::string line = pending.substr( start, pos - start );
+            start = pos + 1;
             if ( !line.empty() && line.back() == '\r' )
             {
                 line.pop_back();
@@ -2341,36 +3598,81 @@ void AIDesignWindow::ReadProcessOutput()
             if ( line.find( "VSPAERO_THIN" ) != std::string::npos
                  && line.find( "GetSetIndex" ) != std::string::npos )
             {
-                // OpenVSP prints this harmless message while creating the thin
-                // geometry set. GA runs it once per evaluation; keep the log clean.
                 if ( !suppressed_thin_warning )
                 {
                     suppressed_thin_warning = true;
-                    Fl::awake( PostLogCB, new LogMessage{
-                        "[warn] 已隐藏 OpenVSP 的已知无害日志（VSPAERO_THIN 初次查找），不影响计算。" } );
+                    auto* warn_msg = new LogMessage{
+                        "[warn] 已隐藏 OpenVSP 的已知无害日志（VSPAERO_THIN 初次查找），不影响计算。" };
+                    if ( Fl::awake( PostLogCB, warn_msg ) != 0 )
+                    {
+                        delete warn_msg;
+                    }
                 }
                 continue;
             }
             if ( !line.empty() )
             {
-                Fl::awake( PostLogCB, new LogMessage{ line } );
+                auto* log_msg = new LogMessage{ std::move( line ) };
+                if ( Fl::awake( PostLogCB, log_msg ) != 0 )
+                {
+                    delete log_msg;
+                }
             }
         }
+        if ( start > 0 )
+        {
+            pending.erase( 0, start );
+        }
+    }
+    if ( !pending.empty() && pending.back() == '\r' )
+    {
+        pending.pop_back();
     }
     if ( !pending.empty() )
     {
-        Fl::awake( PostLogCB, new LogMessage{ pending } );
+        auto* tail_msg = new LogMessage{ std::move( pending ) };
+        if ( Fl::awake( PostLogCB, tail_msg ) != 0 )
+        {
+            delete tail_msg;
+        }
     }
 
-    WaitForSingleObject( process, INFINITE );
-    DWORD exit_code = 0;
-    GetExitCodeProcess( process, &exit_code );
-    CloseHandle( read_pipe );
-    CloseHandle( process );
-    m_ReadPipe = nullptr;
-    m_ProcessHandle = nullptr;
+    DWORD exit_code = 1;
+    if ( process )
+    {
+        WaitForSingleObject( process, INFINITE );
+        if ( !GetExitCodeProcess( process, &exit_code ) )
+        {
+            exit_code = 1;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock( m_ProcessMutex );
+        if ( m_ReadPipe )
+        {
+            CloseHandle( static_cast<HANDLE>( m_ReadPipe ) );
+            m_ReadPipe = nullptr;
+        }
+        if ( m_ProcessHandle )
+        {
+            CloseHandle( static_cast<HANDLE>( m_ProcessHandle ) );
+            m_ProcessHandle = nullptr;
+        }
+        if ( m_JobHandle )
+        {
+            CloseHandle( static_cast<HANDLE>( m_JobHandle ) );
+            m_JobHandle = nullptr;
+        }
+        m_ProcessId = 0;
+    }
 
-    Fl::awake( PostFinishedCB, new FinishedMessage{ static_cast<int>( exit_code ) } );
+    m_PendingExitCode.store( static_cast<int>( exit_code ) );
+    m_FinishPending.store( true );
+    auto* fin_msg = new FinishedMessage{ static_cast<int>( exit_code ) };
+    if ( Fl::awake( PostFinishedCB, fin_msg ) != 0 )
+    {
+        delete fin_msg;
+    }
 }
 
 void AIDesignWindow::PostLogCB( void* data )
@@ -2412,9 +3714,32 @@ void AIDesignWindow::PostFinishedCB( void* data )
     }
 }
 
+void AIDesignWindow::FinishPollCB( void* data )
+{
+    AIDesignWindow* window = static_cast<AIDesignWindow*>( data );
+    if ( !window )
+    {
+        return;
+    }
+    if ( window->m_FinishPending.load() )
+    {
+        window->ProcessFinished( window->m_PendingExitCode.load() );
+        return;
+    }
+    if ( window->m_Running.load() )
+    {
+        Fl::repeat_timeout( 0.25, FinishPollCB, window );
+    }
+}
+
 void AIDesignWindow::ProcessFinished( int exit_code )
 {
-    m_Running = false;
+    Fl::remove_timeout( FinishPollCB, this );
+    if ( !m_Running.exchange( false ) && !m_FinishPending.load() )
+    {
+        return;
+    }
+    m_FinishPending.store( false );
     m_StartButton->activate();
     m_GAButton->activate();
     m_StopButton->deactivate();
@@ -2427,12 +3752,17 @@ void AIDesignWindow::ProcessFinished( int exit_code )
     if ( m_StopRequested.load() )
     {
         m_StopRequested = false;
-        SetStatus( "已停止 AI 设计进程。", false );
-        AppendLog( "[status] 用户已停止 AI 设计进程。" );
+        m_AutoImportOnFinish = false;
+        SetStatus( "已停止设计进程。", false );
+        AppendLog( "[status] 用户已停止设计进程。" );
         return;
     }
 
     bool ok = false;
+    bool degraded = false;
+    bool unmet = false;
+    bool invalid_solver = false;
+    std::string current_model;
     if ( !m_OutputDir.empty() )
     {
         const std::string result_path = JoinPath( m_OutputDir, "result.json" );
@@ -2443,7 +3773,10 @@ void AIDesignWindow::ProcessFinished( int exit_code )
             stream << in.rdbuf();
             const std::string result = stream.str();
             const std::string ok_value = ExtractJsonBool( result, "ok" );
-            ok = ( ok_value == "true" || ok_value == "True" );
+            ok = exit_code == 0 && ( ok_value == "true" || ok_value == "True" );
+            degraded = ExtractJsonBool( result, "degraded" ) == "true";
+            unmet = ExtractJsonBool( result, "target_met" ) == "false";
+            invalid_solver = ExtractJsonBool( result, "solver_ok" ) == "false";
             const std::string report = ExtractJsonString( result, "report_path" );
             if ( !report.empty() && FileExists( report ) )
             {
@@ -2453,7 +3786,17 @@ void AIDesignWindow::ProcessFinished( int exit_code )
             const std::string model = ExtractJsonString( result, "model_path" );
             if ( !model.empty() && FileExists( model ) )
             {
-                m_LastModelPath = model;
+                current_model = model;
+            }
+            const std::string notes = ExtractJsonString( result, "llm_summary" );
+            if ( !notes.empty() )
+            {
+                AppendLog( "[模型建议，非验收结论] " + notes );
+            }
+            const std::string summary = ExtractJsonString( result, "summary" );
+            if ( !summary.empty() )
+            {
+                AppendLog( "[summary] " + summary );
             }
             const std::string error = ExtractJsonString( result, "error" );
             if ( !error.empty() )
@@ -2463,13 +3806,15 @@ void AIDesignWindow::ProcessFinished( int exit_code )
         }
     }
 
-    if ( m_LastModelPath.empty() && !m_OutputDir.empty() )
+    if ( ok && current_model.empty() && !m_OutputDir.empty() )
     {
-        m_LastModelPath = FindNewestVsp3( m_OutputDir );
+        current_model = FindNewestVsp3( m_OutputDir );
     }
-    if ( !m_OutputDir.empty() )
+    // Keep both paths paired with the same successful design, including after a failed retry.
+    if ( ok )
     {
-        m_LastResultPath = JoinPath( m_OutputDir, "result.json" );
+        m_LastModelPath = current_model;
+        m_LastResultPath = current_model.empty() ? "" : JoinPath( m_OutputDir, "result.json" );
     }
     if ( !m_LastModelPath.empty() && FileExists( m_LastModelPath ) )
     {
@@ -2480,13 +3825,73 @@ void AIDesignWindow::ProcessFinished( int exit_code )
     if ( ok )
     {
         const bool was_ga = ( m_LastTask == "ga" );
-        SetStatus( ( was_ga ? "优化完成。模型: " : "设计完成。报告: " )
+        const bool was_fwd = ( m_LastTask == "forward" );
+        const bool was_dyn = ( m_LastTask == "dynamics" );
+        const bool was_prop_anim = ( m_LastTask == "prop_anim" );
+        const bool auto_import = m_AutoImportOnFinish;
+        m_AutoImportOnFinish = false;
+
+        // 只要本次输出目录生成了 dynamics_ui.txt，自动回填到原生动稳定性面板
+        if ( !m_OutputDir.empty() && m_DynamicsPanel )
+        {
+            const std::string dyn_ui = JoinPath( m_OutputDir, "dynamics_ui.txt" );
+            if ( FileExists( dyn_ui ) && m_DynamicsPanel->LoadFromUiFile( dyn_ui ) )
+            {
+                AppendLog( "[status] 已将 VSPAERO -stab 高保真动稳定性结果自动载入界面（五模态 + 时域曲线 + s 平面极点）。" );
+            }
+        }
+
+        // 若本次输出目录生成了螺旋桨动画（MP4 / GIF / 原生帧序列），自动绑定内置播放器
+        if ( !m_OutputDir.empty() && m_ForwardHost )
+        {
+            const std::string bin_p = JoinPath( m_OutputDir, "prop_anim_preview.bin" );
+            const std::string mp4_p = JoinPath( m_OutputDir, "prop_animation.mp4" );
+            const std::string gif_p = JoinPath( m_OutputDir, "prop_animation.gif" );
+            if ( FileExists( bin_p ) )
+            {
+                m_ForwardHost->SetPropellerAnimation( bin_p,
+                                                      FileExists( mp4_p ) ? mp4_p : "",
+                                                      FileExists( gif_p ) ? gif_p : "" );
+                AppendLog( "[status] 螺旋桨 3D 旋转与尾迹动画已就绪，可点击“播放已生成动画…”在原生内置播放器回放。" );
+                if ( was_prop_anim )
+                {
+                    SetStatus( "螺旋桨 3D 旋转与尾迹动画生成完成，已打开原生内置播放器！", false );
+                    m_ForwardHost->OpenPropellerAnimationPlayer();
+                    return;
+                }
+            }
+        }
+
+        if ( invalid_solver || unmet || degraded )
+        {
+            std::string status = "计算结束：";
+            if ( invalid_solver ) status += "求解结果未通过校验；";
+            if ( unmet ) status += "设计目标未满足；";
+            if ( degraded ) status += "已降级或回退；";
+            SetStatus( status + "请核对计算摘要及报告。", true );
+            return;
+        }
+        if ( auto_import && !m_LastModelPath.empty() && FileExists( m_LastModelPath ) && g_ImportModelHandler )
+        {
+            if ( g_ImportModelHandler( m_LastModelPath ) )
+            {
+                SetStatus( "正向快速建模完成，已自动载入 OpenVSP 三维主视图！", false );
+                AppendLog( "[status] 已自动将正向模型载入 OpenVSP 三维主视图: " + m_LastModelPath );
+                return;
+            }
+        }
+        SetStatus( ( was_dyn ? "高保真动稳定性求解完成（已回填五模态与曲线）。报告: "
+                   : ( was_ga ? "优化完成。模型: "
+                   : ( was_fwd ? "正向设计完成。报告: " : "设计完成。报告: " ) ) )
                    + ( was_ga
                            ? ( m_LastModelPath.empty() ? "(未返回路径)" : m_LastModelPath )
-                           : ( m_ReportPath.empty() ? "(未返回路径)" : m_ReportPath ) ), false );
-        AppendLog( was_ga ? "[status] 遗传算法优化完成，可点击“导入OpenVSP”导入模型，"
-                            "或“打开设计报告”查看 GA 报告。"
-                         : "[status] 设计完成，可点击“打开设计报告”或“导入OpenVSP”编辑。" );
+                           : ( m_ReportPath.empty()
+                                   ? ( m_LastModelPath.empty() ? "(已完成)" : m_LastModelPath )
+                                   : m_ReportPath ) ), false );
+        AppendLog( was_dyn ? "[status] 高保真 VSPAERO 动稳定性分析完成，已回填界面；可切换 3D 姿态 / s 平面极点图或点击“打开设计报告”。"
+                 : ( was_ga ? "[status] 遗传算法优化完成，可点击“导入OpenVSP”导入模型，"
+                              "或“打开设计报告”查看 GA 报告。"
+                            : "[status] 计算完成，可点击“打开设计报告”或“导入OpenVSP”在三维主视图编辑。" ) );
     }
     else if ( exit_code == 0 )
     {
@@ -2516,11 +3921,18 @@ void AIDesignWindow::StopDesign()
         return;
     }
     m_StopRequested = true;
-    if ( m_ProcessHandle )
     {
-        TerminateProcess( static_cast<HANDLE>( m_ProcessHandle ), 1 );
+        std::lock_guard<std::mutex> lock( m_ProcessMutex );
+        if ( m_JobHandle )
+        {
+            TerminateJobObject( static_cast<HANDLE>( m_JobHandle ), 1 );
+        }
+        else if ( m_ProcessHandle )
+        {
+            TerminateProcess( static_cast<HANDLE>( m_ProcessHandle ), 1 );
+        }
     }
-    SetStatus( "已请求停止 AI 设计进程。", true );
+    SetStatus( "已请求停止 AI 设计进程（含子求解器）。", true );
 }
 
 void AIDesignWindow::OpenReport()
@@ -2531,7 +3943,14 @@ void AIDesignWindow::OpenReport()
         return;
     }
     const std::wstring path = Widen( m_ReportPath );
-    ShellExecuteW( nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL );
+    const INT_PTR rc = reinterpret_cast<INT_PTR>(
+        ShellExecuteW( nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL ) );
+    if ( rc <= 32 )
+    {
+        SetStatus( "无法打开报告文件（错误码 " + std::to_string( rc ) + "）。", true );
+        fl_alert( "无法打开报告文件：%s\n（ShellExecute 错误码 %lld）",
+                  m_ReportPath.c_str(), static_cast<long long>( rc ) );
+    }
 }
 
 void AIDesignWindow::AppendLog( const std::string& line )
@@ -2545,7 +3964,26 @@ void AIDesignWindow::AppendLog( const std::string& line )
     const int len = m_LogBuffer->length();
     if ( len > 400000 )
     {
-        m_LogBuffer->remove( 0, len - 200000 );
+        int cut = len - 200000;
+        // Advance past UTF-8 continuation bytes and prefer cutting cleanly at a newline.
+        while ( cut < len )
+        {
+            const unsigned char ch = static_cast<unsigned char>( m_LogBuffer->byte_at( cut ) );
+            if ( ch == '\n' )
+            {
+                ++cut;
+                break;
+            }
+            if ( ( ch & 0xC0 ) != 0x80 && cut > len - 196000 )
+            {
+                break;
+            }
+            ++cut;
+        }
+        if ( cut > 0 && cut <= len )
+        {
+            m_LogBuffer->remove( 0, cut );
+        }
     }
     m_LogDisplay->insert_position( m_LogBuffer->length() );
     m_LogDisplay->show_insert_position();
@@ -2665,9 +4103,10 @@ void AIDesignWindow::UploadDocuments()
     }
 
     Fl_Native_File_Chooser chooser;
-    chooser.title( "选择设计输入文档" );
+    chooser.title( "选择设计输入文档或翼型 .dat 文件" );
     chooser.type( Fl_Native_File_Chooser::BROWSE_MULTI_FILE );
-    chooser.filter( "设计文档\t*.docx;*.pdf;*.xlsx;*.xls;*.txt;*.md;*.csv;*.json;*.log\n"
+    chooser.filter( "设计文档与翼型\t*.docx;*.pdf;*.xlsx;*.xls;*.txt;*.md;*.csv;*.json;*.log;*.dat;*.af\n"
+                    "翼型坐标文件\t*.dat;*.af\n"
                     "所有文件\t*.*" );
     if ( chooser.show() != 0 )
     {
@@ -2868,8 +4307,13 @@ void AIDesignWindow::CloseCB( Fl_Widget*, void* data )
     AIDesignWindow* window = static_cast<AIDesignWindow*>( data );
     if ( window )
     {
+        if ( window->m_DynamicsPanel ) window->m_DynamicsPanel->StopAnimation();
+        if ( window->m_ForwardHost ) window->m_ForwardHost->StopPropellerSpin();
         window->StoreCurrentConfig( false );
-        window->SaveSettings();
+        if ( window->m_ConfigDirty )
+        {
+            window->SaveSettings();
+        }
         window->hide();
     }
 }
@@ -2906,41 +4350,84 @@ void AIDesignWindow::StoreCurrentConfig( bool explicit_save, int provider_index 
         if ( key.empty() )
         {
             m_ProviderKeys.erase( id );
+            m_DirtyKeyIds.erase( id );
+            m_ErasedKeyIds.insert( id );
+            m_ConfigDirty = true;
         }
         else
         {
-            m_ProviderKeys[id] = key;
+            const auto it_k = m_ProviderKeys.find( id );
+            if ( it_k == m_ProviderKeys.end() || it_k->second != key )
+            {
+                m_ProviderKeys[id] = key;
+                m_DirtyKeyIds.insert( id );
+                m_ErasedKeyIds.erase( id );
+                m_ConfigDirty = true;
+            }
         }
     }
     else if ( !key.empty() )
     {
         // Remember in-memory keys when switching provider so they are not lost.
-        m_ProviderKeys[id] = key;
+        const auto it_k = m_ProviderKeys.find( id );
+        if ( it_k == m_ProviderKeys.end() || it_k->second != key )
+        {
+            m_ProviderKeys[id] = key;
+            m_DirtyKeyIds.insert( id );
+            m_ErasedKeyIds.erase( id );
+            m_ConfigDirty = true;
+        }
     }
-    // 请求地址和模型也按服务商分别保存；否则切换服务商/重启后会回到
-    // 内置默认地址，导致“Key 对但地址错”的 401/404。
+    // 请求地址和模型也按服务商分别保存；仅在相对已加载/已保存值发生变更时标脏。
     if ( !base.empty() )
     {
-        m_ProviderBases[id] = base;
+        const auto it_b = m_ProviderBases.find( id );
+        if ( it_b == m_ProviderBases.end() || it_b->second != base )
+        {
+            m_ProviderBases[id] = base;
+            m_DirtyBaseIds.insert( id );
+            m_ConfigDirty = true;
+        }
     }
     if ( !model.empty() )
     {
-        m_ProviderModels[id] = model;
+        const auto it_m = m_ProviderModels.find( id );
+        if ( it_m == m_ProviderModels.end() || it_m->second != model )
+        {
+            m_ProviderModels[id] = model;
+            m_DirtyModelIds.insert( id );
+            m_ConfigDirty = true;
+        }
     }
 }
 
 void AIDesignWindow::SaveApiKey()
 {
     StoreCurrentConfig( true );
-    SaveSettings();
-    const int index = m_ProviderChoice ? m_ProviderChoice->value() : 0;
-    const std::string key = m_ApiKeyInput && m_ApiKeyInput->value()
-                                ? m_ApiKeyInput->value() : "";
+    const bool saved_ok = SaveSettings();
+    const int index = SafeProviderIndex();
+    std::string key = m_ApiKeyInput && m_ApiKeyInput->value()
+                          ? m_ApiKeyInput->value() : "";
     if ( key.empty() )
     {
-        SetStatus( "已清除该服务商保存的 API Key（不会写入磁盘）。", true );
-        AppendLog( "[status] 已清除 " + std::string( kProviders[index].label )
-                   + " 的本地 API Key。" );
+        if ( saved_ok )
+        {
+            SetStatus( "已清除该服务商保存的 API Key（不会写入磁盘）。", true );
+            AppendLog( "[status] 已清除 " + std::string( kProviders[index].label )
+                       + " 的本地 API Key。" );
+        }
+        else
+        {
+            SetStatus( "写入本地配置失败，未能清除磁盘上的旧记录。", true );
+            AppendLog( "[error] 保存配置失败，请检查 %LOCALAPPDATA%\\OpenVSP-R2 写入权限。" );
+        }
+        return;
+    }
+    WipeString( key );
+    if ( !saved_ok )
+    {
+        SetStatus( "API Key DPAPI 加密或配置写入失败，未保存明文。", true );
+        AppendLog( "[error] API Key 加密或写入本地配置文件失败，拒绝以明文落盘。" );
         return;
     }
     SetStatus( "API Key 与请求地址已加密保存到本机，正在验证...", false );
@@ -3052,10 +4539,12 @@ void AIDesignWindow::SwitchProvider( int provider_index )
     {
         return;
     }
+    // Invalidate any in-flight model fetch / key verification from the previous provider.
+    ++m_FetchGen;
+    ++m_VerifyGen;
     // 回调触发时 Fl_Choice 的 value() 已经是新服务商；当前输入框/Key 仍属于旧服务商，
     // 必须先按旧的 m_LastProviderIndex 存储，否则会把旧地址/Key 写到新服务商名下。
     StoreCurrentConfig( false, m_LastProviderIndex );
-    SaveSettings();
     ApplyProvider( provider_index, true );
     const std::string id = kProviders[provider_index].id;
     const auto saved_base = m_ProviderBases.find( id );
@@ -3076,14 +4565,15 @@ void AIDesignWindow::SwitchProvider( int provider_index )
         bool found = false;
         for ( const std::string& item : builtin )
         {
-            m_ModelChoice->add( item.c_str() );
+            AddModelMenuItem( m_ModelChoice, item );
             if ( item == saved_model->second ) found = true;
         }
         if ( !found )
         {
-            m_ModelChoice->add( saved_model->second.c_str() );
+            AddModelMenuItem( m_ModelChoice, saved_model->second );
         }
         m_ModelChoice->value( saved_model->second.c_str() );
+        m_ModelChoice->update_menubutton();
     }
     const auto key = m_ProviderKeys.find( id );
     if ( key != m_ProviderKeys.end() && !key->second.empty() )
@@ -3099,9 +4589,17 @@ void AIDesignWindow::SwitchProvider( int provider_index )
         SetStatus( "已切换到 " + std::string( kProviders[provider_index].label )
                    + "，尚未保存 API Key；填写后点“保存”。", false );
     }
+    if ( m_LastProviderIndex != provider_index )
+    {
+        m_DirtyProvider = true;
+        m_ConfigDirty = true;
+    }
     m_LastProviderIndex = provider_index;
     StoreCurrentConfig( false, m_LastProviderIndex );
-    SaveSettings();
+    if ( m_ConfigDirty )
+    {
+        SaveSettings();
+    }
 }
 
 void AIDesignWindow::StartVerifyKey()
@@ -3110,7 +4608,7 @@ void AIDesignWindow::StartVerifyKey()
     {
         return;
     }
-    const std::string key = m_ApiKeyInput->value() ? m_ApiKeyInput->value() : "";
+    std::string key = m_ApiKeyInput->value() ? m_ApiKeyInput->value() : "";
     const std::string base = Trim( m_BaseUrlInput->value()
                                        ? m_BaseUrlInput->value() : "" );
     if ( key.empty() )
@@ -3120,11 +4618,13 @@ void AIDesignWindow::StartVerifyKey()
     }
     if ( base.empty() )
     {
+        WipeString( key );
         SetStatus( "未填写请求地址，无法验证 API Key。", true );
         return;
     }
     if ( m_VerifyRunning.load() )
     {
+        WipeString( key );
         SetStatus( "正在验证 API Key，请稍候...", false );
         return;
     }
@@ -3132,53 +4632,59 @@ void AIDesignWindow::StartVerifyKey()
     {
         m_VerifyThread.join();
     }
-    const int index = m_ProviderChoice->value();
+    const int index = SafeProviderIndex();
+    const uint64_t gen = ++m_VerifyGen;
     const std::string model = m_ModelChoice && m_ModelChoice->value()
                                   ? Trim( m_ModelChoice->value() ) : "";
+    const std::string python = ResolvePython();
+    const std::string agent = ResolveAgentScript();
+    const std::string ai_dir = ResolveAIDir();
     m_VerifyRunning = true;
-    m_VerifyThread = std::thread( [this, base, key, index, model]()
+    try
     {
-        std::string url = base;
-        while ( !url.empty() && url.back() == '/' )
+        m_VerifyThread = std::thread( [this, base, key, index, gen, model, python, agent, ai_dir]() mutable
         {
-            url.pop_back();
-        }
-        url += "/chat/completions";
-        std::string body;
-        std::string error;
-        bool ok = false;
-        std::string text;
-        if ( model.empty() )
-        {
-            text = "API Key 验证失败：未选择模型。";
-        }
-        else
-        {
-            // 真正发起一次最小 chat/completions 调用，验证 Key 与所选模型均可调用；
-            // 仅发送极少量 token，不发送任何本地文件/业务数据。
-            std::string payload = "{\"model\":\"" + JsonEscape( model )
-                + "\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],"
-                  "\"max_tokens\":8,\"stream\":false}";
-            if ( !HttpPostJson( url, key, payload, body, error ) )
+            std::string body;
+            std::string error;
+            bool ok = false;
+            std::string text;
+            if ( model.empty() )
             {
-                text = "Key 验证失败: " + error;
-            }
-            else if ( body.find( "\"error\"" ) != std::string::npos
-                      || body.find( "\"choices\"" ) == std::string::npos
-                      || body.find( "\"finish_reason\"" ) == std::string::npos )
-            {
-                text = "Key 验证失败：模型响应无效。";
+                text = "API Key 验证失败：未选择模型。";
             }
             else
             {
-                ok = true;
-                text = "Key 验证成功: " + std::string( kProviders[index].label )
-                       + " / " + model;
+                // 由带官方数字签名的内置 Python 执行最小连通性校验，主程序本身不发起外部网络请求。
+                std::string request_json = "{\"action\":\"verify_key\",\"base_url\":\""
+                    + JsonEscape( base ) + "\",\"api_key\":\"" + JsonEscape( key )
+                    + "\",\"model\":\"" + JsonEscape( model ) + "\",\"timeout\":20}";
+                WipeString( key );
+                if ( !RunProviderRpc( python, agent, ai_dir, request_json, 25000, body, error, &m_CancelRpc ) )
+                {
+                    text = "Key 验证失败: " + error;
+                }
+                else
+                {
+                    ok = true;
+                    text = "Key 验证成功: " + std::string( kProviders[index].label )
+                           + " / " + model;
+                }
             }
-        }
+            WipeString( key );
+            m_VerifyRunning = false;
+            auto* msg = new VerifyMessage{ gen, index, ok, text };
+            if ( Fl::awake( PostVerifyCB, msg ) != 0 )
+            {
+                delete msg;
+            }
+        } );
+    }
+    catch ( const std::exception& e )
+    {
         m_VerifyRunning = false;
-        Fl::awake( PostVerifyCB, new VerifyMessage{ ok, text } );
-    } );
+        SetStatus( std::string( "启动 API Key 验证线程失败: " ) + e.what(), true );
+    }
+    WipeString( key );
 }
 
 void AIDesignWindow::PostVerifyCB( void* data )
@@ -3186,7 +4692,9 @@ void AIDesignWindow::PostVerifyCB( void* data )
     VerifyMessage* message = static_cast<VerifyMessage*>( data );
     if ( message )
     {
-        if ( g_AIDesignWindow )
+        if ( g_AIDesignWindow &&
+             message->gen == g_AIDesignWindow->m_VerifyGen.load() &&
+             message->provider_index == g_AIDesignWindow->SafeProviderIndex() )
         {
             g_AIDesignWindow->SetStatus( message->text, !message->ok );
             g_AIDesignWindow->AppendLog( std::string( message->ok ? "[status] " : "[warn] " )
@@ -3236,6 +4744,7 @@ void AIDesignWindow::LoadSettings()
     std::map<std::string, std::string> keys;
     std::map<std::string, std::string> bases;
     std::map<std::string, std::string> models;
+    bool saw_plaintext_key = false;
     std::string line;
     while ( std::getline( in, line ) )
     {
@@ -3245,18 +4754,18 @@ void AIDesignWindow::LoadSettings()
             continue;
         }
         const std::string name = Trim( line.substr( 0, equals ) );
-        const std::string value = Trim( line.substr( equals + 1 ) );
+        std::string value = Trim( line.substr( equals + 1 ) );
         if ( name == "provider" )
         {
             provider = std::atoi( value.c_str() );
         }
         else if ( name == "base_url" )
         {
-            legacy_base = value;
+            legacy_base = StripLineBreaks( value );
         }
         else if ( name == "model" )
         {
-            legacy_model = value;
+            legacy_model = StripLineBreaks( value );
         }
         else if ( name == "api_key" )
         {
@@ -3265,18 +4774,24 @@ void AIDesignWindow::LoadSettings()
         else if ( name.rfind( "api_key_", 0 ) == 0 )
         {
             const std::string id = name.substr( 8 );
-            const std::string plain = UnprotectSecret( value );
+            bool is_plain = false;
+            std::string plain = UnprotectSecret( value, &is_plain );
+            if ( is_plain )
+            {
+                saw_plaintext_key = true;
+            }
             if ( !id.empty() && !plain.empty() )
             {
-                keys[id] = plain;
+                keys[id] = std::move( plain );
             }
+            WipeString( plain );
         }
         else if ( name.rfind( "base_url_", 0 ) == 0 )
         {
             const std::string id = name.substr( 9 );
             if ( !id.empty() && !value.empty() )
             {
-                bases[id] = value;
+                bases[id] = StripLineBreaks( value );
             }
         }
         else if ( name.rfind( "model_", 0 ) == 0 )
@@ -3284,9 +4799,10 @@ void AIDesignWindow::LoadSettings()
             const std::string id = name.substr( 6 );
             if ( !id.empty() && !value.empty() )
             {
-                models[id] = value;
+                models[id] = StripLineBreaks( value );
             }
         }
+        WipeString( value );
     }
     if ( provider < 0 || provider >= kProviderCount )
     {
@@ -3295,12 +4811,23 @@ void AIDesignWindow::LoadSettings()
     // migrate old single-key/single-address format to the current provider
     if ( !legacy_key.empty() )
     {
-        const std::string plain = UnprotectSecret( legacy_key );
+        bool is_plain = false;
+        std::string plain = UnprotectSecret( legacy_key, &is_plain );
+        if ( is_plain )
+        {
+            saw_plaintext_key = true;
+        }
         const std::string current_id = kProviders[provider].id;
         if ( !plain.empty() && keys.find( current_id ) == keys.end() )
         {
-            keys[current_id] = plain;
+            keys[current_id] = std::move( plain );
         }
+        WipeString( plain );
+    }
+    WipeString( legacy_key );
+    if ( saw_plaintext_key )
+    {
+        AppendLog( "[warn] 检测到本地配置中存在未加密的旧版明文 API Key，建议点击“保存”升级为 DPAPI 加密存储。" );
     }
     if ( !legacy_base.empty() )
     {
@@ -3318,9 +4845,13 @@ void AIDesignWindow::LoadSettings()
             models[current_id] = legacy_model;
         }
     }
-    m_ProviderKeys = keys;
-    m_ProviderBases = bases;
-    m_ProviderModels = models;
+    for ( auto& kv : m_ProviderKeys )
+    {
+        WipeString( kv.second );
+    }
+    m_ProviderKeys = std::move( keys );
+    m_ProviderBases = std::move( bases );
+    m_ProviderModels = std::move( models );
     m_ProviderChoice->value( provider );
     m_LastProviderIndex = provider;
     ApplyProvider( provider, false );
@@ -3339,7 +4870,7 @@ void AIDesignWindow::LoadSettings()
     const std::vector<std::string> builtin = SplitComma( kProviders[provider].builtin_models );
     for ( const std::string& item : builtin )
     {
-        m_ModelChoice->add( item.c_str() );
+        AddModelMenuItem( m_ModelChoice, item );
     }
     std::string model = builtin.empty() ? std::string() : builtin.front();
     const auto saved_model = m_ProviderModels.find( id );
@@ -3360,9 +4891,10 @@ void AIDesignWindow::LoadSettings()
     {
         if ( !model_found )
         {
-            m_ModelChoice->add( model.c_str() );
+            AddModelMenuItem( m_ModelChoice, model );
         }
         m_ModelChoice->value( model.c_str() );
+        m_ModelChoice->update_menubutton();
     }
 
     const auto key = m_ProviderKeys.find( id );
@@ -3370,54 +4902,190 @@ void AIDesignWindow::LoadSettings()
     {
         m_ApiKeyInput->value( key->second.c_str() );
     }
+    m_ConfigDirty = false;
+    m_DirtyProvider = false;
+    m_DirtyBaseIds.clear();
+    m_DirtyModelIds.clear();
+    m_DirtyKeyIds.clear();
+    m_ErasedKeyIds.clear();
 }
 
-void AIDesignWindow::SaveSettings() const
+bool AIDesignWindow::SaveSettings() const
 {
     const std::string path = SettingsPath();
     if ( path.empty() )
     {
-        return;
+        return false;
     }
-    std::ofstream out( Widen( path ), std::ios::binary | std::ios::trunc );
-    if ( !out )
+    // 先从磁盘重读最新配置，仅覆盖本窗口确实修改过的键，避免覆盖其它并发窗口的新配置。
+    int merged_provider = m_ProviderChoice ? m_ProviderChoice->value() : 0;
+    std::string merged_legacy_base;
+    std::string merged_legacy_model;
+    std::map<std::string, std::string> merged_bases;
+    std::map<std::string, std::string> merged_models;
+    std::map<std::string, std::string> merged_encrypted_keys;
+    bool has_disk = false;
     {
-        return;
-    }
-    const std::string base = m_BaseUrlInput && m_BaseUrlInput->value()
-                                 ? Trim( m_BaseUrlInput->value() ) : "";
-    const std::string model = m_ModelChoice && m_ModelChoice->value()
-                                  ? Trim( m_ModelChoice->value() ) : "";
-    out << "provider=" << m_ProviderChoice->value() << "\n";
-    out << "base_url=" << base << "\n";
-    out << "model=" << model << "\n";
-    for ( const auto& item : m_ProviderBases )
-    {
-        if ( !item.first.empty() && !item.second.empty() )
+        std::ifstream existing( Widen( path ), std::ios::binary );
+        if ( existing )
         {
-            out << "base_url_" << item.first << "=" << item.second << "\n";
+            has_disk = true;
+            std::string line;
+            while ( std::getline( existing, line ) )
+            {
+                const size_t equals = line.find( '=' );
+                if ( equals == std::string::npos )
+                {
+                    continue;
+                }
+                const std::string name = Trim( line.substr( 0, equals ) );
+                const std::string value = StripLineBreaks( Trim( line.substr( equals + 1 ) ) );
+                if ( name == "provider" && !m_DirtyProvider )
+                {
+                    merged_provider = std::atoi( value.c_str() );
+                }
+                else if ( name == "base_url" )
+                {
+                    merged_legacy_base = value;
+                }
+                else if ( name == "model" )
+                {
+                    merged_legacy_model = value;
+                }
+                else if ( name.rfind( "base_url_", 0 ) == 0 )
+                {
+                    const std::string id = name.substr( 9 );
+                    if ( !id.empty() && !value.empty() ) merged_bases[id] = value;
+                }
+                else if ( name.rfind( "model_", 0 ) == 0 )
+                {
+                    const std::string id = name.substr( 6 );
+                    if ( !id.empty() && !value.empty() ) merged_models[id] = value;
+                }
+                else if ( name.rfind( "api_key_", 0 ) == 0 )
+                {
+                    const std::string id = name.substr( 8 );
+                    if ( !id.empty() && !value.empty() ) merged_encrypted_keys[id] = value;
+                }
+            }
         }
     }
-    for ( const auto& item : m_ProviderModels )
+    if ( !has_disk )
     {
-        if ( !item.first.empty() && !item.second.empty() )
+        merged_bases = m_ProviderBases;
+        merged_models = m_ProviderModels;
+    }
+    else
+    {
+        for ( const std::string& id : m_DirtyBaseIds )
         {
-            out << "model_" << item.first << "=" << item.second << "\n";
+            const auto it = m_ProviderBases.find( id );
+            if ( it != m_ProviderBases.end() && !it->second.empty() ) merged_bases[id] = it->second;
         }
+        for ( const std::string& id : m_DirtyModelIds )
+        {
+            const auto it = m_ProviderModels.find( id );
+            if ( it != m_ProviderModels.end() && !it->second.empty() ) merged_models[id] = it->second;
+        }
+    }
+    const std::string active_id = CurrentProviderId();
+    const std::string base = StripLineBreaks( m_BaseUrlInput && m_BaseUrlInput->value()
+                                                  ? Trim( m_BaseUrlInput->value() ) : "" );
+    const std::string model = StripLineBreaks( m_ModelChoice && m_ModelChoice->value()
+                                                   ? Trim( m_ModelChoice->value() ) : "" );
+    if ( !has_disk || m_DirtyProvider || m_DirtyBaseIds.count( active_id ) )
+    {
+        merged_legacy_base = base;
+    }
+    if ( !has_disk || m_DirtyProvider || m_DirtyModelIds.count( active_id ) )
+    {
+        merged_legacy_model = model;
+    }
+    if ( merged_provider < 0 || merged_provider >= kProviderCount )
+    {
+        merged_provider = 0;
+    }
+    for ( const std::string& id : m_ErasedKeyIds )
+    {
+        merged_encrypted_keys.erase( id );
     }
     // Only DPAPI-encrypted blobs are written; plaintext key never touches disk.
-    for ( const auto& item : m_ProviderKeys )
+    bool secrets_ok = true;
+    if ( !has_disk )
     {
-        if ( item.first.empty() || item.second.empty() )
+        for ( const auto& item : m_ProviderKeys )
         {
-            continue;
-        }
-        const std::string protected_key = ProtectSecret( item.second );
-        if ( !protected_key.empty() )
-        {
-            out << "api_key_" << item.first << "=" << protected_key << "\n";
+            if ( item.first.empty() || item.second.empty() ) continue;
+            const std::string protected_key = ProtectSecret( item.second );
+            if ( !protected_key.empty() ) merged_encrypted_keys[item.first] = protected_key;
+            else secrets_ok = false;
         }
     }
+    else
+    {
+        for ( const std::string& id : m_DirtyKeyIds )
+        {
+            const auto it = m_ProviderKeys.find( id );
+            if ( it == m_ProviderKeys.end() || it->second.empty() ) continue;
+            const std::string protected_key = ProtectSecret( it->second );
+            if ( !protected_key.empty() ) merged_encrypted_keys[id] = protected_key;
+            else secrets_ok = false;
+        }
+    }
+
+    const std::string tmp_path = path + "." + std::to_string( GetCurrentProcessId() ) + ".tmp";
+    const std::wstring w_tmp = Widen( tmp_path );
+    const std::wstring w_path = Widen( path );
+    std::ofstream out( w_tmp, std::ios::binary | std::ios::trunc );
+    if ( !out )
+    {
+        return false;
+    }
+    out << "provider=" << merged_provider << "\n";
+    out << "base_url=" << merged_legacy_base << "\n";
+    out << "model=" << merged_legacy_model << "\n";
+    for ( const auto& item : merged_bases )
+    {
+        if ( !item.first.empty() && !item.second.empty() )
+        {
+            out << "base_url_" << StripLineBreaks( item.first ) << "=" << StripLineBreaks( item.second ) << "\n";
+        }
+    }
+    for ( const auto& item : merged_models )
+    {
+        if ( !item.first.empty() && !item.second.empty() )
+        {
+            out << "model_" << StripLineBreaks( item.first ) << "=" << StripLineBreaks( item.second ) << "\n";
+        }
+    }
+    for ( const auto& item : merged_encrypted_keys )
+    {
+        if ( !item.first.empty() && !item.second.empty() )
+        {
+            out << "api_key_" << StripLineBreaks( item.first ) << "=" << StripLineBreaks( item.second ) << "\n";
+        }
+    }
+    out.flush();
+    const bool write_ok = out.good();
+    out.close();
+    if ( !secrets_ok || !write_ok || out.fail() )
+    {
+        DeleteFileW( w_tmp.c_str() );
+        return false;
+    }
+    if ( !MoveFileExW( w_tmp.c_str(), w_path.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH ) )
+    {
+        DeleteFileW( w_tmp.c_str() );
+        return false;
+    }
+    m_ConfigDirty = false;
+    m_DirtyProvider = false;
+    m_DirtyBaseIds.clear();
+    m_DirtyModelIds.clear();
+    m_DirtyKeyIds.clear();
+    m_ErasedKeyIds.clear();
+    return true;
 }
 
 

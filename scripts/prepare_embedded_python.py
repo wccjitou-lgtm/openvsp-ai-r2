@@ -2,7 +2,7 @@
 """Download Python 3.13 embeddable and install AI dependencies into ai/python.
 
 Usage (from repo root, with a host Python 3.13):
-    python scripts\prepare_embedded_python.py
+    python scripts\\prepare_embedded_python.py
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ VERSION = "3.13.3"
 URL = f"https://www.python.org/ftp/python/{VERSION}/python-{VERSION}-embed-amd64.zip"
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "ai" / "python"
-REQUIREMENTS = ("numpy", "python-docx", "matplotlib", "pypdf", "openpyxl", "six")
+REQUIREMENTS = ("numpy", "python-docx", "matplotlib", "Pillow", "pypdf", "openpyxl", "defusedxml", "six")
 
 
 def main() -> int:
@@ -31,7 +31,7 @@ def main() -> int:
         archive.extractall(TARGET)
     pth = TARGET / "python313._pth"
     pth.write_text(
-        "python313.zip\n.\nLib\\site-packages\nimport site\n",
+        "python313.zip\n.\n..\\..\\python\\openvsp\nLib\\site-packages\nimport site\n",
         encoding="utf-8",
     )
     site = TARGET / "Lib" / "site-packages"

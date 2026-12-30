@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -32,7 +33,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
         "base_url": "https://api.deepseek.com",
         "model": "deepseek-flash",
-        "builtin_models": ["deepseek-flash"],
+        "builtin_models": ["deepseek-flash", "deepseek-v4-pro"],
         "env_keys": ("DEEPSEEK_API_KEY",),
         "label": "DeepSeek",
         "tool_choice": "auto",
@@ -49,7 +50,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "kimi": {
         "base_url": "https://api.moonshot.cn/v1",
         "model": "kimi-k3.1-pro",
-        "builtin_models": ["kimi-k3.1-pro", "kimi-k3", "kimi-k2.7-code", "kimi-k2.6"],
+        "builtin_models": ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3", "kimi-k2.7-code", "kimi-k2.6"],
         "env_keys": ("MOONSHOT_API_KEY", "KIMI_API_KEY"),
         "label": "Kimi (Moonshot)",
         "tool_choice": "auto",
@@ -83,8 +84,52 @@ DEFAULT_API_KEY_ENV = "OPENVSP_AI_API_KEY"
 _DESIGN_KEYS = (
     "aoa_start", "aoa_end", "aoa_npts", "beta_list", "wake_iters",
     "n_cpu", "mach", "velocity_ms", "altitude_m", "stability",
+    "stability_alpha_deg", "rebuild_on_optimize", "stability_refine",
+    "criteria_refine", "attachments_max_chars", "attachments_max_total_chars",
+    "phase0_extract", "use_mission_sizing", "trade_study",
 )
 _VSP_KEYS = ("openvsp_root", "vspaero_exe", "pythonpath", "timeout_s", "export_formats")
+
+
+_PRESET_ENV_KEYS = frozenset(
+    k for preset in PROVIDER_PRESETS.values() for k in preset.get("env_keys", ())
+)
+_ALLOWED_API_KEY_ENVS = frozenset(GENERIC_ENV_KEYS) | _PRESET_ENV_KEYS
+_ALLOWED_LLM_ENV_PREFIXES = (
+    "OPENAI_", "DEEPSEEK_", "MOONSHOT_", "KIMI_", "ZHIPU_", "ZHIPUAI_",
+    "BIGMODEL_", "GLM_", "ANTHROPIC_", "DASHSCOPE_", "QWEN_", "OPENROUTER_",
+    "SILICONFLOW_", "GEMINI_", "MISTRAL_", "COHERE_", "GROQ_", "TOGETHER_",
+    "OLLAMA_", "VLLM_", "OPENVSP_AI_", "AERO_AI_",
+)
+_DENIED_ENV_PREFIXES = (
+    "AWS_", "GITHUB_", "GH_", "AZURE_", "GOOGLE_APPLICATION_CREDENTIALS",
+    "GCP_", "SSH_", "NPM_", "PYPI_", "SLACK_", "DISCORD_", "STRIPE_",
+    "DB_", "DATABASE_", "GITLAB_", "BITBUCKET_", "DOCKER_", "KUBE",
+    "SECRET_", "PASSWORD", "TOKEN", "COOKIE", "SESSION",
+)
+_DENIED_ENV_EXACT = frozenset({
+    "PATH", "HOME", "USER", "USERNAME", "USERPROFILE", "APPDATA",
+    "LOCALAPPDATA", "TEMP", "TMP", "WINDIR", "SYSTEMROOT", "COMSPEC",
+    "OS", "COMPUTERNAME", "GOOGLE_APPLICATION_CREDENTIALS",
+})
+
+
+def _is_allowed_api_key_env(name: str) -> bool:
+    """仅允许读取 LLM API key 类环境变量，拒绝系统/云/代码托管凭据。"""
+    key = (name or "").strip().upper()
+    if not key or key in _DENIED_ENV_EXACT:
+        return False
+    if any(key.startswith(prefix) for prefix in _DENIED_ENV_PREFIXES):
+        return False
+    if key in _ALLOWED_API_KEY_ENVS:
+        return True
+    if key.endswith("_LLM_KEY") or key.endswith("_LLM_API_KEY") or key.endswith("_AI_API_KEY"):
+        return True
+    if any(key.startswith(prefix) for prefix in _ALLOWED_LLM_ENV_PREFIXES) and (
+        key.endswith("_API_KEY") or key.endswith("_KEY")
+    ):
+        return True
+    return False
 
 
 class ConfigError(ValueError):
@@ -92,13 +137,16 @@ class ConfigError(ValueError):
 
 
 def _expand_env_ref(value: str) -> str:
-    """支持 ``${ENV_VAR}`` / ``$ENV_VAR`` 形式的 key 间接引用。"""
+    """支持 ``${ENV_VAR}`` / ``$ENV_VAR`` 形式的 LLM API key 间接引用（受白名单限制）。"""
     if not isinstance(value, str) or not value:
         return value
     match = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", value.strip())
     if not match:
         return value
-    return os.environ.get(match.group(1), "")
+    env_name = match.group(1)
+    if not _is_allowed_api_key_env(env_name):
+        raise ConfigError(f"api_key 不允许引用非 LLM 密钥环境变量: {env_name}")
+    return os.environ.get(env_name, "")
 
 
 def _as_bool(value: Any, default: bool = False) -> bool:
@@ -150,7 +198,7 @@ class AIConfig:
 
     provider: str = "deepseek"
     base_url: str = ""
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     api_key_env: str = DEFAULT_API_KEY_ENV
     model: str = ""
     prompt: str = ""
@@ -165,8 +213,14 @@ class AIConfig:
     vsp: dict[str, Any] = field(default_factory=dict)
     #: 上传附件文档路径列表（GUI「上传文档…」写入 ai_job.json 的 attachments）
     attachments: list[str] = field(default_factory=list)
-    #: 任务模式：design（默认设计流程）| ga（遗传算法优化）
+    #: 任务模式：design（默认设计流程）| forward（参数化正向设计）| dynamics（高保真动稳定性）| ga（遗传算法优化）| modify（设计修改）
     task: str = "design"
+    #: 设计领域：auto（自动识别）| aircraft（整机飞行器）| propeller（螺旋桨）| airfoil（翼型）
+    domain: str = "auto"
+    #: 正向设计结构化参数（由嵌入式正向设计面板写入 ai_job.json）
+    forward_params: dict[str, Any] = field(default_factory=dict)
+    #: 动稳定性求解参数（扰动类型/幅值/脉宽/仿真时长/惯量覆盖，由嵌入式动稳面板写入）
+    dynamics_params: dict[str, Any] = field(default_factory=dict)
     #: GA 参数（population/generations/time_budget_s/objective/...，见 ga_optimizer.GAConfig）
     ga: dict[str, Any] = field(default_factory=dict)
     #: GA 基线参考模型（上次 result.json 的 model_path 或空）
@@ -188,12 +242,15 @@ class AIConfig:
     @classmethod
     def from_file(cls, config_path: str | os.PathLike, offline: bool = False,
                   mode_override: str | None = None,
-                  task_override: str | None = None) -> "AIConfig":
+                  task_override: str | None = None,
+                  domain_override: str | None = None) -> "AIConfig":
         path = Path(config_path).expanduser()
         if not path.is_file():
             raise ConfigError(f"配置文件不存在: {path}")
         try:
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"无法读取配置文件: {path}: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise ConfigError(f"配置文件不是合法 JSON: {path}: {exc}") from exc
         if not isinstance(raw, dict):
@@ -206,8 +263,12 @@ class AIConfig:
             cfg.mode = "offline"
         if mode_override:
             cfg.mode = str(mode_override)
+            if cfg.mode.strip().lower() == "llm" and not offline:
+                cfg.offline = False
         if task_override:
             cfg.task = str(task_override)
+        if domain_override:
+            cfg.domain = str(domain_override).strip().lower()
         cfg._finalize()
         return cfg
 
@@ -218,15 +279,25 @@ class AIConfig:
         ga_cfg = raw.get("ga") if isinstance(raw.get("ga"), dict) else {}
         operating = (raw.get("operating_conditions")
                      if isinstance(raw.get("operating_conditions"), dict) else {})
+        forward_params = (raw.get("forward_params")
+                          if isinstance(raw.get("forward_params"), dict) else {})
+        dynamics_params = (raw.get("dynamics_params")
+                           if isinstance(raw.get("dynamics_params"), dict) else {})
         known = {
             "provider", "base_url", "api_key", "api_key_env", "model", "prompt",
             "output_dir", "template", "report_template", "ui", "mode",
             "max_iterations", "temperature", "attachments",
-            "task", "ga", "seed_model", "case_model", "parent_model",
+            "task", "domain", "forward_params", "dynamics_params", "ga", "seed_model", "case_model", "parent_model",
             "parent_result", "modify", "operating_conditions",
             "timeout", "offline", "design", "vsp", "title",
         }
         unknown = sorted(set(raw) - known)
+        raw_task = str(raw.get("task") or "").strip().lower()
+        if not raw_task:
+            raw_task = "modify" if _as_bool(raw.get("modify"), False) else "design"
+        raw_domain = str(raw.get("domain") or "auto").strip().lower() or "auto"
+        if raw_domain not in ("auto", "aircraft", "propeller", "airfoil"):
+            raw_domain = "auto"
         cfg = cls(
             provider=str(raw.get("provider", "deepseek")).strip().lower() or "deepseek",
             base_url=str(raw.get("base_url") or "").strip(),
@@ -244,7 +315,10 @@ class AIConfig:
             design={k: design[k] for k in _DESIGN_KEYS if k in design},
             vsp={k: vsp_cfg[k] for k in _VSP_KEYS if k in vsp_cfg},
             attachments=_as_str_list(raw.get("attachments")),
-            task=str(raw.get("task") or "design").strip().lower() or "design",
+            task=raw_task,
+            domain=raw_domain,
+            forward_params=dict(forward_params),
+            dynamics_params=dict(dynamics_params),
             ga={str(key): value for key, value in ga_cfg.items()},
             seed_model=str(raw.get("seed_model") or "").strip(),
             case_model=str(raw.get("case_model") or "").strip(),
@@ -256,6 +330,12 @@ class AIConfig:
         )
         if unknown:
             cfg.warnings.append(f"忽略未知配置项: {', '.join(unknown)}")
+        unknown_design = sorted(set(design) - set(_DESIGN_KEYS))
+        if unknown_design:
+            cfg.warnings.append(f"忽略未知 design 配置项: {', '.join(unknown_design)}")
+        unknown_vsp = sorted(set(vsp_cfg) - set(_VSP_KEYS))
+        if unknown_vsp:
+            cfg.warnings.append(f"忽略未知 vsp 配置项: {', '.join(unknown_vsp)}")
         return cfg
 
     # ------------------------------------------------------------------ 校验
@@ -269,16 +349,23 @@ class AIConfig:
         if not self.model:
             self.model = preset["model"]
         self.base_url = self.base_url.rstrip("/")
-        if self.provider == "custom" and not self.base_url and self.mode != "offline":
-            raise ConfigError("provider=custom 时必须显式配置 base_url")
         if self.mode in _MODE_ALIASES:
             self.mode = _MODE_ALIASES[self.mode]
         if self.mode not in VALID_MODES:
             raise ConfigError(f"mode 非法: {self.mode!r}，可选: {', '.join(VALID_MODES)}")
+        if self.provider == "custom" and not self.base_url and self.mode != "offline" and not self.offline:
+            raise ConfigError("provider=custom 时必须显式配置 base_url")
         self.max_iterations = max(1, min(_as_int(self.max_iterations, DEFAULT_MAX_ITERATIONS),
                                          MAX_ITERATIONS_LIMIT))
         if not self.prompt:
-            raise ConfigError("配置缺少 prompt（自然语言设计需求）")
+            task_low = str(self.task or "").strip().lower()
+            if task_low in ("dynamics", "dynamic", "dynamic_stability", "dyn") or self.dynamics_params:
+                self.prompt = "整机飞行器动稳定性与操纵性分析"
+            elif task_low in ("forward", "forward_design", "parametric") or self.forward_params:
+                domain_label = {"aircraft": "整机飞行器", "propeller": "螺旋桨", "airfoil": "翼型"}.get(self.domain, "气动")
+                self.prompt = f"{domain_label}参数化正向设计"
+            else:
+                raise ConfigError("配置缺少 prompt（自然语言设计需求）")
         if not self.output_dir:
             self.output_dir = str(DEFAULT_OUTPUT_DIR / "run")
         self.output_dir = str(self.resolve_path(self.output_dir))
@@ -300,9 +387,9 @@ class AIConfig:
         if self.attachments:
             self.design.setdefault("attachments_max_chars", 60000)
             self.design.setdefault("attachments_max_total_chars", 240000)
-        if not (0.0 <= self.temperature <= 2.0):
+        if not math.isfinite(self.temperature) or not (0.0 <= self.temperature <= 2.0):
             self.temperature = 0.3
-        if self.timeout <= 0:
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
             self.timeout = 120.0
         # 设计/求解默认参数
         self.design.setdefault("aoa_start", -4.0)
@@ -320,8 +407,12 @@ class AIConfig:
             task = "ga"
         if task in ("modify", "modify_design", "iteration", "followup"):
             task = "modify"
-        if task not in ("design", "ga", "modify"):
-            raise ConfigError(f"task 非法: {self.task!r}，可选: design / ga / modify")
+        if task in ("forward", "forward_design", "parametric"):
+            task = "forward"
+        if task in ("dynamics", "dynamic", "dynamic_stability", "dyn"):
+            task = "dynamics"
+        if task not in ("design", "ga", "modify", "forward", "dynamics"):
+            raise ConfigError(f"task 非法: {self.task!r}，可选: design / forward / dynamics / ga / modify")
         self.task = task
         if self.seed_model:
             self.seed_model = str(self.resolve_path(self.seed_model))
@@ -344,6 +435,11 @@ class AIConfig:
                 setattr(self, field_name, value)
                 if not Path(value).is_file():
                     self.warnings.append(f"{field_name} 不存在（继续修改功能将无法引用）: {value}")
+        if self.api_key_env and not _is_allowed_api_key_env(self.api_key_env):
+            self.warnings.append(
+                f"api_key_env={self.api_key_env!r} 不在允许的 LLM 密钥变量白名单内，已忽略"
+            )
+            self.api_key_env = DEFAULT_API_KEY_ENV
         cleaned_operating: dict[str, float] = {}
         for key, value in (self.operating_conditions or {}).items():
             if key not in ("altitude_m", "speed_cruise_ms", "velocity_ms",
@@ -351,10 +447,20 @@ class AIConfig:
                 self.warnings.append(f"忽略未知 operating_conditions 字段: {key}")
                 continue
             try:
-                cleaned_operating[key] = float(value)
+                fval = float(value)
             except (TypeError, ValueError):
                 self.warnings.append(
                     f"operating_conditions.{key} 不是数值，已忽略: {value!r}")
+                continue
+            if not math.isfinite(fval):
+                self.warnings.append(
+                    f"operating_conditions.{key} 不是有限数，已忽略: {value!r}")
+                continue
+            if key in ("rho", "sound_speed_ms", "speed_cruise_ms", "velocity_ms") and fval <= 0.0:
+                self.warnings.append(
+                    f"operating_conditions.{key} 必须为正数，已忽略: {value!r}")
+                continue
+            cleaned_operating[key] = fval
         self.operating_conditions = cleaned_operating
         if self.task == "ga" or self.ga:
             from .ga_optimizer import GAConfig
@@ -372,7 +478,7 @@ class AIConfig:
                     self.warnings.append(
                         f"ga.{key} 不是数值，已用默认值 {self.ga[key]}")
                     continue
-                if abs(raw_value - float(self.ga[key])) > 1e-9:
+                if not math.isfinite(raw_value) or abs(raw_value - float(self.ga[key])) > 1e-9:
                     self.warnings.append(
                         f"ga.{key}={raw_ga[key]} 超出允许范围，已调整为 {self.ga[key]}")
             if self.task == "design":
@@ -391,7 +497,7 @@ class AIConfig:
         for candidate in candidates:
             if candidate.exists():
                 return candidate.resolve()
-        return candidates[1].resolve()
+        return (self._config_dir / path).resolve() if self._config_dir else (AI_ROOT / path).resolve()
 
     def ensure_output_dir(self) -> Path:
         out = Path(self.output_dir)
@@ -429,7 +535,11 @@ class AIConfig:
     @property
     def api_key_env_names(self) -> tuple[str, ...]:
         names: list[str] = []
-        for name in ((self.api_key_env,) + GENERIC_ENV_KEYS
+        custom_env = (self.api_key_env,) if _is_allowed_api_key_env(self.api_key_env) else ()
+        # Do not forward ambient cloud credentials to a local model server.
+        if self.is_local_provider:
+            return custom_env
+        for name in (custom_env + GENERIC_ENV_KEYS
                      + tuple(self.preset.get("env_keys", ()))):
             if name and name not in names:
                 names.append(name)
@@ -449,13 +559,17 @@ class AIConfig:
         return bool(self.effective_api_key)
 
     @property
+    def is_local_provider(self) -> bool:
+        from .studio_support import is_loopback_url
+
+        return self.provider == "custom" and is_loopback_url(self.base_url)
+
+    @property
     def can_use_llm(self) -> bool:
         """是否具备调用在线 LLM 的条件（模式 + base_url + key + model）。"""
         if self.mode == "offline" or self.offline:
             return False
-        if self.mode == "llm" and not (self.has_api_key and self.model):
-            return False
-        return bool(self.base_url and self.has_api_key and self.model)
+        return bool(self.base_url and self.model and (self.has_api_key or self.is_local_provider))
 
     def effective_mode(self) -> str:
         if self.mode == "offline" or self.offline:
@@ -477,7 +591,7 @@ class AIConfig:
         warnings = list(self.warnings)
         if not Path(self.template).is_file():
             warnings.append(f"报告模板不存在，将使用内置从头生成: {self.template}")
-        if self.mode == "llm" and not self.has_api_key:
+        if self.mode == "llm" and not (self.has_api_key or self.is_local_provider):
             raise ConfigError(
                 "mode=llm 但未提供 api_key（环境变量 "
                 + "/".join(self.api_key_env_names)
@@ -513,6 +627,9 @@ class AIConfig:
             "vsp": dict(self.vsp),
             "attachments": list(self.attachments),
             "task": self.task,
+            "domain": self.domain,
+            "forward_params": dict(self.forward_params),
+            "dynamics_params": dict(self.dynamics_params),
             "ga": dict(self.ga),
             "seed_model": self.seed_model,
             "case_model": self.case_model,
@@ -528,12 +645,18 @@ class AIConfig:
             return self.title
         if self.task == "ga":
             return "遗传算法优化设计报告"
+        if self.task == "forward":
+            return "无人机参数化正向设计分析报告"
+        if self.task == "dynamics":
+            return "无人机动稳定性与操纵性分析报告"
         return "无人机气动设计分析报告"
 
 
 def load_config(config_path: str | os.PathLike, offline: bool = False,
                 mode: str | None = None,
-                task: str | None = None) -> AIConfig:
+                task: str | None = None,
+                domain: str | None = None) -> AIConfig:
     config = AIConfig.from_file(config_path, offline=offline,
-                                mode_override=mode, task_override=task)
+                                mode_override=mode, task_override=task,
+                                domain_override=domain)
     return config

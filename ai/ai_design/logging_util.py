@@ -77,7 +77,8 @@ class Logger:
                         for line in rendered.split("\n"):
                             fh.write(f"{stamp} {line}\n")
                 except OSError:
-                    self._log_path = None
+                    # 瞬时文件锁/磁盘抖动时不永久禁用文件日志，下次写尝试恢复
+                    pass
         return rendered
 
     # 常用速记
@@ -150,6 +151,9 @@ class PrefixedLogger:
 
     def info(self, message: object) -> str:
         return self.log("info", message)
+
+    def debug(self, message: object) -> str:
+        return self.log("debug", message)
 
     def tail(self, n: int | None = None) -> list[str]:
         return self._parent.tail(n)

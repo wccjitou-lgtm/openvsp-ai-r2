@@ -38,3 +38,14 @@ docs/**/_qa/
 *.lod
 *.tag
 *.taglist
+
+# Local runtimes, installers, and binaries
+ai/python/
+ai/vendor/xfoil/*.exe
+*.exe
+*.dll
+*.pyd
+*.zip
+*.sha256
+settings.ini
+**/settings.ini

@@ -32,6 +32,7 @@ AdvLinkScreen.cpp
 AdvLinkVarRenameScreen.cpp
 AeroStructScreen.cpp
 AIDesignWindow.cpp
+AIForwardPanels.cpp
 AirfoilExportScreen.cpp
 AttributeEditor.cpp
 AttributeScreen.cpp
@@ -64,7 +65,6 @@ HumanGeomScreen.cpp
 IGESOptionsScreen.cpp
 IGESStructureOptionsScreen.cpp
 ImportScreen.cpp
-MainGLWindow.cpp
 MainGLWindow.cpp
 MainVSPScreen.cpp
 ManageBackgroundScreen.cpp
@@ -128,6 +128,7 @@ AdvLinkScreen.h
 AdvLinkVarRenameScreen.h
 AeroStructScreen.h
 AIDesignWindow.h
+AIForwardPanels.h
 AirfoilExportScreen.h
 AttributeEditor.h
 AttributeScreen.h
@@ -160,7 +161,6 @@ HumanGeomScreen.h
 IGESOptionsScreen.h
 IGESStructureOptionsScreen.h
 ImportScreen.h
-MainGLWindow.h
 MainGLWindow.h
 MainVSPScreen.h
 ManageBackgroundScreen.h

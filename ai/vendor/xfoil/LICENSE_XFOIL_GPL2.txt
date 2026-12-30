@@ -1,0 +1,30 @@
+XFOIL 6.99 External Solver Notice (GPL-2.0)
+===========================================
+
+This directory bundles the standalone `xfoil.exe` executable, invoked strictly
+as an external subprocess via stdin/stdout files (never linked into OpenVSP or
+Python — mere aggregation under GPL-2.0).
+
+- Software: XFOIL 6.99 (Subsonic Airfoil Development System)
+- Authors: Mark Drela & Harold Youngren (MIT)
+- License: GNU General Public License, Version 2 (GPL-2.0)
+- Official Website & Upstream Source Code:
+  https://web.mit.edu/drela/Public/web/xfoil/
+- Full GPL-2.0 License Text:
+  https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+Written Offer for Source Code (GPL-2.0 Section 3b):
+---------------------------------------------------
+In accordance with Section 3(b) of the GNU General Public License Version 2,
+the distributor of this OpenVSP AI R2.3 package offers, valid for at least
+three (3) years from the distribution date, to provide any third party with a
+complete machine-readable copy of the corresponding unmodified XFOIL 6.99
+source code (xfoil6.99.tgz) for a charge no more than the cost of physically
+performing source distribution, upon request via the project repository:
+https://github.com/wccjitou-lgtm/openvsp-ai-r2
+
+Warranty Disclaimer:
+--------------------
+XFOIL is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License Version 2 for details.

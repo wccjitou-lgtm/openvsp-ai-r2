@@ -17,6 +17,8 @@
 #define _USE_MATH_DEFINES
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 
 #include "main.h"
 #include "MainVSPScreen.h"
@@ -42,8 +44,6 @@
 #include "SurfaceIntersectionScreen.h"
 #include "StructScreen.h"
 #include "StructAssemblyScreen.h"
-
-using namespace vsp;
 
 using namespace vsp;
 
@@ -80,11 +80,17 @@ MainVSPScreen::MainVSPScreen( ScreenMgr* mgr ) : ActionScreen( mgr )
         vector< VspScreen* > geomscreen_vec = mgs->GetGeomScreenVec();
         for ( int i = 0; i < geomscreen_vec.size(); i++ )
         {
-            geom_group_width = std::max( geom_group_width, geomscreen_vec[i]->GetFlWindow()->w() );
+            if ( geomscreen_vec[i] && geomscreen_vec[i]->GetFlWindow() )
+            {
+                geom_group_width = std::max( geom_group_width, geomscreen_vec[i]->GetFlWindow()->w() );
+            }
+        }
+        // Add ManageGeomScreen's width
+        if ( mgs->GetFlWindow() )
+        {
+            geom_group_width += mgs->GetFlWindow()->w();
         }
     }
-    // Add ManageGeomScreen's width
-    geom_group_width += mgs->GetFlWindow()->w();
 
     //==== Figure out which is smaller, remaining width or the height ====//
     int w_allow = std::max( 500, w - geom_group_width - 20 );
@@ -191,7 +197,9 @@ MainVSPScreen::MainVSPScreen( ScreenMgr* mgr ) : ActionScreen( mgr )
 
 
     // m_AboutMenuItem.Init( mgr, m_MenuBar, "Help/About...", ScreenMgr:: );
-    m_AIDesignMenuItem.Init( this, m_MenuBar, "AI辅助/AI 设计..." );
+    m_AIDesignMenuItem.Init( this, m_MenuBar, "AI辅助/AI 整机设计..." );
+    m_AIPropellerMenuItem.Init( this, m_MenuBar, "AI辅助/AI 螺旋桨设计..." );
+    m_AIAirfoilMenuItem.Init( this, m_MenuBar, "AI辅助/AI 翼型设计..." );
     AIDesignWindow::SetImportModelHandler( [this]( const std::string& path )
     {
         return LoadModelForEditing( path );
@@ -241,7 +249,7 @@ MainVSPScreen::MainVSPScreen( ScreenMgr* mgr ) : ActionScreen( mgr )
 
     m_GenLayout.AddX( filew );
 
-    m_TitleBox = new Fl_Box(m_GenLayout.GetX(), m_GenLayout.GetY(), m_GenLayout.GetRemainX(), 20, "OpenVSP AI R2 : Vehicle Sketch Pad" );
+    m_TitleBox = new Fl_Box(m_GenLayout.GetX(), m_GenLayout.GetY(), m_GenLayout.GetRemainX(), 20, "OpenVSP AI V3.1 : Vehicle Sketch Pad" );
     m_TitleBox->box(FL_EMBOSSED_BOX);
     m_TitleBox->labeltype(FL_EMBOSSED_LABEL);
     m_TitleBox->labelsize(15);
@@ -251,6 +259,7 @@ MainVSPScreen::MainVSPScreen( ScreenMgr* mgr ) : ActionScreen( mgr )
 
 MainVSPScreen::~MainVSPScreen()
 {
+    AIDesignWindow::SetImportModelHandler( nullptr );
     delete m_GlWin;
 }
 
@@ -346,11 +355,57 @@ bool MainVSPScreen::LoadModelForEditing( const std::string& path )
         return false;
     }
 
+    // Verify the file exists, is readable, and is non-empty before clearing the current model.
+    std::error_code ec;
+    const std::filesystem::path fpath = std::filesystem::u8path( path );
+    if ( !std::filesystem::is_regular_file( fpath, ec ) || ec )
+    {
+        return false;
+    }
+    const auto fsize = std::filesystem::file_size( fpath, ec );
+    if ( ec || fsize == 0 )
+    {
+        return false;
+    }
+    {
+        std::ifstream test_in( fpath, std::ios::binary );
+        if ( !test_in )
+        {
+            return false;
+        }
+        char probe[64] = {};
+        test_in.read( probe, sizeof( probe ) );
+        const std::streamsize got = test_in.gcount();
+        if ( got <= 0 )
+        {
+            return false;
+        }
+        std::streamsize idx = 0;
+        if ( got >= 3 &&
+             static_cast<unsigned char>( probe[0] ) == 0xEF &&
+             static_cast<unsigned char>( probe[1] ) == 0xBB &&
+             static_cast<unsigned char>( probe[2] ) == 0xBF )
+        {
+            idx = 3;
+        }
+        while ( idx < got && ( probe[idx] == ' ' || probe[idx] == '\t' || probe[idx] == '\r' || probe[idx] == '\n' ) )
+        {
+            ++idx;
+        }
+        if ( idx >= got || probe[idx] != '<' )
+        {
+            return false;
+        }
+    }
+
     // Same load path as File/Open..., so the generated AI/GA model replaces the
     // current vehicle and becomes fully editable in the GUI.
     vehicle->Renew();
     vehicle->SetVSP3FileName( path );
-    vehicle->ReadXMLFile( path );
+    if ( vehicle->ReadXMLFile( path ) != 0 || vehicle->GetGeomVec().empty() )
+    {
+        return false;
+    }
 
     if ( m_GlWin )
     {
@@ -362,6 +417,10 @@ bool MainVSPScreen::LoadModelForEditing( const std::string& path )
                 (float)-center.x(), (float)-center.y(), (float)-center.z() );
         }
         m_GlWin->redraw();
+    }
+    if ( m_ScreenMgr )
+    {
+        m_ScreenMgr->SetUpdateFlag( true );
     }
     return true;
 }
@@ -422,7 +481,7 @@ void MainVSPScreen::SetFileLabel( const string &fname )
     m_FileNameBox->copy_label( label.c_str() );
 
     // In menu bar, file name only.
-    string title = string( "OpenVSP AI R2" ) + "     " + GetFilename( fname );
+    string title = string( "OpenVSP AI V3.1" ) + "     " + GetFilename( fname );
     m_FLTK_Window->copy_label( title.c_str() );
 }
 
@@ -486,6 +545,7 @@ void MainVSPScreen::ExitVSP()
             return;
 
         case(1):
+            AIDesignWindow::ShutdownIfRunning();
             exit( 0 );
 
         case(2):
@@ -505,6 +565,7 @@ void MainVSPScreen::ExitVSP()
                 }
                 return;
             }
+            AIDesignWindow::ShutdownIfRunning();
             exit( 0 );
     }
 }
@@ -766,7 +827,15 @@ void MainVSPScreen::ActionCB( void * data )
     }
     else if ( data == &m_AIDesignMenuItem )
     {
-        AIDesignWindow::ShowWindow();
+        AIDesignWindow::ShowWindow( "aircraft" );
+    }
+    else if ( data == &m_AIPropellerMenuItem )
+    {
+        AIDesignWindow::ShowWindow( "propeller" );
+    }
+    else if ( data == &m_AIAirfoilMenuItem )
+    {
+        AIDesignWindow::ShowWindow( "airfoil" );
     }
     else if ( data == &m_OnlineHelpMenuItem )
     {
@@ -808,7 +877,7 @@ void MainVSPScreen::ScreenGrab( const string & fname, int w, int h, bool transpa
         // of w/h yields the larger image, so the capture is undistorted.
         int sw = m_GlWin->pixel_w();
         int sh = m_GlWin->pixel_h();
-        if ( sw > 0 && sh > 0 )
+        if ( sw > 0 && sh > 0 && w > 0 && h > 0 )
         {
             double screen_ar = ( double )sw / ( double )sh;
             if ( ( double )w / ( double )h < screen_ar )

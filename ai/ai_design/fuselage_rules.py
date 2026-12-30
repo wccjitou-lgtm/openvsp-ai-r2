@@ -1,10 +1,10 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """机身规则：圆截面、平滑曲率、经验长度与机头位置。
 
 经验依据（总体设计常用范围；参见 Raymer/Roskam 总体设计章节）：
 - 常规小型固定翼机身长度约为 0.70~0.80 翼展；
 - 高空长航时/细长机身约为 0.70 翼展；
-- 飞翼中央体约为 0.50~0.55 翼展；
+- 飞翼中央体约为 1.15~1.26 倍根弦（约 0.25~0.32 翼展），紧凑包覆翼根且无长尾梁；
 - 机翼前缘约位于机身长度的 22%~30% 处（机头段 22%~30% L）；
 - 尾臂约 2.5~3.0 MAC（由尾容量和重心/焦点再修正）。
 
@@ -111,7 +111,7 @@ def build_fuselage_rules(spec: Any, span_m: float, mac_m: float,
                          tip_chord_m: float | None = None) -> dict[str, Any]:
     span = max(float(span_m), 0.3)
     mac = max(float(mac_m), 0.05)
-    root = float(root_chord_m or (0.8 * mac))
+    root = float(root_chord_m if root_chord_m is not None else (1.2 * mac))
     tip = float(tip_chord_m or (root * float(getattr(spec, "taper_ratio", 0.6) or 0.6)))
     area = 0.5 * (root + tip) * span
     config = str(getattr(spec, "configuration", "") or "conventional")
@@ -119,25 +119,30 @@ def build_fuselage_rules(spec: Any, span_m: float, mac_m: float,
     speed = max(float(getattr(spec, "speed_cruise_ms", 30.0) or 30.0),
                 float(getattr(spec, "speed_max_ms", 30.0) or 30.0))
     altitude = float(getattr(spec, "altitude_m", 0.0) or 0.0)
-    sm = float(getattr(spec, "static_margin", 0.10) or 0.10)
+    sm_raw = getattr(spec, "static_margin", None)
+    sm = float(sm_raw) if sm_raw is not None else 0.10
     vh = float(getattr(spec, "tail_volume_h", 0.50) or 0.50)
     explicit_length = getattr(spec, "fuselage_length_m", None)
 
     if config == "flying_wing":
-        target = 0.52 * span
-        nose = max(0.25 * target, 0.80 * mac)
+        # 飞翼无尾梁，中央体紧密包覆翼根：总长约 1.15~1.26 倍根弦（约 0.25~0.32 翼展）
+        nose = _clamp(0.14 * root, 0.04, 0.22 * root)
         tail_arm = 0.0
         tail_chord = 0.0
-        tail_margin = 0.15 * root
+        tail_margin = _clamp(0.08 * root, 0.03, 0.14 * root)
+        target = min(1.26 * root, max(1.14 * root, 0.30 * span))
         length = max(target, nose + root + tail_margin)
+        excess = max(0.0, length - root)
+        nose = _clamp(0.62 * excess, 0.04, max(0.04, excess - 0.02)) if excess > 0.06 else 0.5 * excess
+        tail_margin = max(0.0, length - root - nose)
         wing_x_le = nose
         x_ac = wing_x_le + 0.25 * mac
         xcg = wing_x_le + 0.27 * mac
         np_target = xcg + sm * mac
         tail_start = 0.72
-        rationale = (f"飞翼中央体：长度 0.52·b（经验范围）={target:.2f} m；"
-                     f"机头 {nose:.2f} m、根弦 {root:.2f} m、尾端余量 {tail_margin:.2f} m；"
-                     f"无独立尾翼")
+        rationale = (f"飞翼中央体：紧凑包覆翼根，总长 {length:.2f} m（约 {length / max(root, 1e-6):.2f}·c_root）；"
+                     f"机头整流 {nose:.2f} m、根弦 {root:.2f} m、后缘整流 {tail_margin:.2f} m；"
+                     f"无独立尾翼与尾梁")
     else:
         ratio = 0.82
         if config == "vtail":
@@ -186,15 +191,32 @@ def build_fuselage_rules(spec: Any, span_m: float, mac_m: float,
                      f"尾翼弦 {tail_chord:.2f} m；重心 x≈{xcg:.2f} m，目标焦点 x≈{np_target:.2f} m")
 
     if explicit_length:
+        min_len = 0.4 if config == "flying_wing" else 0.6
         length = _clamp(float(explicit_length) *
                         max(0.5, float(getattr(spec, "fuselage_length_scale", 1.0) or 1.0)),
-                        0.6, 20.0)
-        if config != "flying_wing":
+                        min_len, 20.0)
+        if config == "flying_wing":
+            excess = max(0.0, length - root)
+            nose = _clamp(0.62 * excess, 0.04, max(0.04, excess - 0.02)) if excess > 0.06 else 0.5 * excess
+            wing_x_le = nose
+            x_ac = wing_x_le + 0.25 * mac
+            xcg = wing_x_le + 0.27 * mac
+            np_target = xcg + sm * mac
+        else:
             nose = _clamp(nose, 0.20 * length, 0.30 * length)
             wing_x_le = nose
+            x_ac = wing_x_le + 0.25 * mac
+            xcg = wing_x_le + 0.27 * mac
+            np_target = xcg + sm * mac
+            tail_arm = max(1.0 * mac, length - nose - root - tail_chord - tail_margin)
         rationale += f"；显式长度 {length:.2f} m"
 
-    radius, radius_reason = _radius_from_conditions(spec, length)
+    explicit_diameter = getattr(spec, "fuselage_diameter_m", None)
+    if explicit_diameter is not None and float(explicit_diameter) > 0:
+        radius = _clamp(0.5 * float(explicit_diameter), 0.04, 2.0)
+        radius_reason = f"显式机身直径 {2.0 * radius:.3f} m（r={radius:.3f} m）"
+    else:
+        radius, radius_reason = _radius_from_conditions(spec, length)
     stations = _make_profile(length, wing_x_le, 0.72)
     rationales = rationale + "；" + radius_reason
     return {

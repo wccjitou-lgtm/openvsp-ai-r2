@@ -1,0 +1,36 @@
+{
+  "S_ref_m2": 1.894,
+  "b_ref_m": 3.2,
+  "c_ref_m": 0.31241112284406897,
+  "xcg_m": 0.3781027807110172,
+  "polar": {
+    "ok": true,
+    "count": 8,
+    "cl_max": 1.319672731676,
+    "alpha_at_cl_max_deg": 12.0,
+    "cl_at_zero_deg": 0.298971292557,
+    "cd_min": 0.010045266231,
+    "alpha_at_cd_min_deg": -2.0,
+    "ld_max": 21.604178162606676,
+    "alpha_at_ld_max_deg": 2.0,
+    "cl_alpha_per_rad": 4.882957961396851,
+    "cl_alpha_per_deg": 0.08522369366284523,
+    "alpha_zero_lift_deg": -3.51640763052758,
+    "sm_polar": 1.109748205461794,
+    "cd0_estimate": 0.010045266231
+  },
+  "stab": {
+    "cl_alpha_per_rad": 4.9917823,
+    "cm_alpha_per_rad": -5.5027417,
+    "cl_beta_per_rad": -0.0306067,
+    "cy_beta_per_rad": -0.0839212,
+    "cl_q": 99.1196844,
+    "cm_q": -176.6834441,
+    "cl_p": -0.0745936,
+    "cn_r": 0.0720022,
+    "sm_from_derivatives": 1.1023601129400213
+  },
+  "vsp3": "D:\\Zcoding\\OpenVSP-R2\\examples\\tandem_case\\design_model.vsp3",
+  "polar_path": "D:\\Zcoding\\OpenVSP-R2\\examples\\tandem_case\\design_model.polar",
+  "stab_path": "D:\\Zcoding\\OpenVSP-R2\\examples\\tandem_case\\design_model_stability.stab"
+}

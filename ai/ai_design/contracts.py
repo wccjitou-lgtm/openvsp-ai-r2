@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """可靠设计的状态、约束与证据契约（schema 2.0 的首批落地）。
 
 本模块只负责“如何表达结论”，不计算气动/质量/配平指标。
@@ -70,8 +70,6 @@ class ConstraintResult:
     def __post_init__(self) -> None:
         if self.status not in VALID_CONSTRAINT_STATUS:
             raise ValueError(f"invalid constraint status: {self.status}")
-        if self.status == "warn":
-            raise ValueError("warn is not a hard-constraint status")
         if self.hard and self.status == STATUS_FAIL and not self.reason_code:
             self.reason_code = "HARD_CONSTRAINT_VIOLATED"
 
@@ -110,23 +108,24 @@ def aggregate_constraints(
         raise ValueError(f"invalid task status: {task_status}")
     items = list(constraints)
     statuses = [c.status for c in items]
-    hard_fail = any(c.hard and c.status == STATUS_FAIL for c in items)
-    hard_unknown = any(c.hard and c.status == STATUS_UNKNOWN for c in items)
-    all_pass = bool(items) and all(c.status == STATUS_PASS for c in items)
+    hard_items = [c for c in items if c.hard]
+    hard_fail = any(c.status == STATUS_FAIL for c in hard_items)
+    hard_unknown = any(c.status == STATUS_UNKNOWN for c in hard_items)
+    all_hard_pass = bool(hard_items) and all(c.status == STATUS_PASS for c in hard_items)
 
     if evidence_status is None:
-        if not items:
+        if not items or not hard_items:
             evidence_status = EVIDENCE_INCOMPLETE
         elif hard_unknown:
             evidence_status = EVIDENCE_INCOMPLETE
-        elif all_pass and all(c.evidence for c in items if c.hard):
+        elif (all_hard_pass or hard_fail) and all(c.evidence for c in hard_items):
             evidence_status = EVIDENCE_COMPLETE
         else:
             evidence_status = EVIDENCE_INCOMPLETE
     if evidence_status not in VALID_EVIDENCE:
         raise ValueError(f"invalid evidence status: {evidence_status}")
 
-    if task_status != TASK_COMPLETED:
+    if task_status != TASK_COMPLETED or evidence_status == EVIDENCE_INVALID:
         feasibility = FEAS_UNKNOWN
         recommendation = REC_DIAGNOSTIC
     elif hard_fail:
@@ -135,15 +134,11 @@ def aggregate_constraints(
     elif hard_unknown or not items:
         feasibility = FEAS_UNKNOWN
         recommendation = REC_DIAGNOSTIC
-    elif all_pass and evidence_status == EVIDENCE_COMPLETE and approved_profile:
+    elif hard_items and all_hard_pass and evidence_status == EVIDENCE_COMPLETE and approved_profile:
         feasibility = FEAS_APPROVED
         recommendation = REC_ENGINEERING
-    elif all_pass:
-        feasibility = FEAS_MODEL
-        recommendation = REC_ANALYSIS
-    elif items and not hard_unknown:
-        # 只有非硬约束（经验/建议）未通过时，仍保留“模型内可行”的提案，
-        # 但证据不完整、推荐为分析级；不能把经验规则当成硬判决。
+    elif hard_items and all_hard_pass:
+        # 硬约束全部通过，仅非硬约束（经验/建议）存在未通过项或未审定配置时保留模型内可行，推荐降为分析级
         feasibility = FEAS_MODEL
         recommendation = REC_ANALYSIS
     else:
@@ -169,7 +164,12 @@ def aggregate_constraints(
 
 
 def constraint_from_dict(data: dict[str, Any]) -> ConstraintResult:
-    evidence = [EvidenceRef(**e) for e in data.get("evidence", [])]
+    valid_ev_fields = {"metric_id", "run_id", "file", "sha256", "method", "applicability"}
+    evidence = [
+        EvidenceRef(**{k: v for k, v in e.items() if k in valid_ev_fields})
+        for e in data.get("evidence", [])
+        if isinstance(e, dict) and "metric_id" in e
+    ]
     return ConstraintResult(
         constraint_id=str(data["constraint_id"]),
         quantity=str(data["quantity"]),

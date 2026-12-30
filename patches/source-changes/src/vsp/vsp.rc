@@ -1,0 +1,38 @@
+//
+// OpenVSP Windows Version Resource (NOSA v1.3)
+//
+
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 3,51,3,5
+ PRODUCTVERSION 3,51,3,5
+ FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS VS_FF_DEBUG
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "OpenVSP Community (NASA OpenVSP Derivative)"
+            VALUE "FileDescription", "OpenVSP AI V3.1 (OpenVSP 3.51.3 zh-CN)"
+            VALUE "FileVersion", "3.51.3.5"
+            VALUE "InternalName", "vsp"
+            VALUE "LegalCopyright", "Released under NASA Open Source Agreement (NOSA) v1.3"
+            VALUE "OriginalFilename", "vsp.exe"
+            VALUE "ProductName", "OpenVSP AI V3.1"
+            VALUE "ProductVersion", "V3.1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

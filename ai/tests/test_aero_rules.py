@@ -23,12 +23,24 @@ def test_design_rules_tool_is_exposed():
 
 
 def test_advisory_failure_does_not_hard_block_model_feasibility():
-    checks = [
+    # 存在通过的硬约束时，软建议项失败不阻断 feasible_under_model
+    checks_with_hard = [
+        ConstraintResult("stall_speed", "失速速度", "pass", hard=True),
         ConstraintResult("wing_loading", "翼载", "pass", hard=False),
         ConstraintResult("tail_volume", "经验尾容量", "fail", hard=False,
                          reason_code="ADVISORY_RULE"),
     ]
-    result = aggregate_constraints(checks, task_status="completed")
-    assert result["feasibility_status"] == "feasible_under_model"
-    assert result["recommendation_status"] == "analysis_only"
-    assert result["summary"]["fail"] == 1
+    res_hard = aggregate_constraints(checks_with_hard, task_status="completed")
+    assert res_hard["feasibility_status"] == "feasible_under_model"
+    assert res_hard["recommendation_status"] == "analysis_only"
+    assert res_hard["summary"]["fail"] == 1
+
+    # 零硬约束时，证据不完整，应返回 unknown / diagnostic_only
+    checks_soft_only = [
+        ConstraintResult("wing_loading", "翼载", "pass", hard=False),
+        ConstraintResult("tail_volume", "经验尾容量", "fail", hard=False,
+                         reason_code="ADVISORY_RULE"),
+    ]
+    res_soft = aggregate_constraints(checks_soft_only, task_status="completed")
+    assert res_soft["feasibility_status"] == "unknown"
+    assert res_soft["recommendation_status"] == "diagnostic_only"

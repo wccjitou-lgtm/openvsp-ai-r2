@@ -23,9 +23,13 @@ EXAMPLES_DIR = AI_ROOT / "examples"
 
 
 @pytest.mark.slow
-def test_offline_cli_end_to_end():
-    config_path = EXAMPLES_DIR / "offline_config.json"
-    assert config_path.is_file()
+def test_offline_cli_end_to_end(tmp_path):
+    sample = json.loads((EXAMPLES_DIR / "offline_config.json").read_text(encoding="utf-8"))
+    output_dir = tmp_path / "offline_demo"
+    sample["output_dir"] = str(output_dir)
+    sample["attachments"] = [str(EXAMPLES_DIR / name) for name in sample["attachments"]]
+    config_path = tmp_path / "offline_config.json"
+    config_path.write_text(json.dumps(sample), encoding="utf-8")
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     completed = subprocess.run(
@@ -44,7 +48,6 @@ def test_offline_cli_end_to_end():
         assert prefix in stdout, f"缺少 {prefix} 日志行"
     assert "[status] 任务完成" in stdout
 
-    output_dir = AI_ROOT / "outputs" / "offline_demo"
     result_path = output_dir / "result.json"
     assert result_path.is_file(), "result.json 未生成"
     result = json.loads(result_path.read_text(encoding="utf-8"))
@@ -67,10 +70,15 @@ def test_offline_cli_end_to_end():
     model_path = Path(result["model_path"])
     assert model_path.is_file() and model_path.suffix == ".vsp3"
     assert model_path.stat().st_size > 10_000
-    assert (output_dir / "design_model.polar").is_file()
-    assert (output_dir / "design_model_stability.stab").is_file()
-
     metrics = result["metrics"]
+    solver = metrics["vspaero"]
+    run_dir = output_dir / "runs" / solver["run_id"]
+    assert Path(solver["run_dir"]) == run_dir
+    for key, filename in (("polar_path", "design_model.polar"),
+                          ("stab_path", "design_model_stability.stab")):
+        assert Path(solver[key]) == run_dir / filename
+        assert Path(solver[key]).stat().st_size > 0
+
     aero = metrics["aero"]
     assert aero["cl_max"] > 0.5
     assert 2.0 < aero["ld_max"] < 80.0

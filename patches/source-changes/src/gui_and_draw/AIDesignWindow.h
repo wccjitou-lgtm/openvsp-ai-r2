@@ -13,30 +13,43 @@
 #define AI_DESIGN_WINDOW_H
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include <FL/Fl_Window.H>
+#include <FL/Fl_Double_Window.H>
 #include <FL/Fl_Text_Buffer.H>
 
+class AIForwardHost;
+class AircraftDynamicsPanel;
 class Fl_Box;
 class Fl_Button;
 class Fl_Check_Button;
 class Fl_Choice;
+class Fl_Group;
 class Fl_Input;
 class Fl_Input_Choice;
 class Fl_Multiline_Input;
 class Fl_Output;
+class Fl_Tabs;
 class Fl_Text_Display;
 
-class AIDesignWindow : public Fl_Window
+class AIDesignWindow : public Fl_Double_Window
 {
 public:
     static AIDesignWindow* GetInstance();
-    static void ShowWindow();
+    static void ShowWindow( const std::string& domain = "" );
+    static void ShutdownIfRunning();
+    void SetDomain( const std::string& domain, bool fill_example = true );
+    void SwitchToTab( const std::string& tab_name );
+    bool IsForwardTabActive() const;
+    bool IsDynamicsTabActive() const;
+    std::string CurrentDomainId() const;
     // The main GUI registers a callback that loads a generated .vsp3 into the
     // current OpenVSP session (for editing after AI/GA optimization).
     static void SetImportModelHandler( std::function<bool( const std::string& )> handler );
@@ -44,18 +57,23 @@ public:
     void AppendLog( const std::string& line );
     void SetStatus( const std::string& text, bool error = false );
     void ProcessFinished( int exit_code );
+    void resize( int X, int Y, int W, int H ) override;
 
 protected:
     AIDesignWindow();
     ~AIDesignWindow() override;
 
     void BuildWidgets();
+    void SyncDynamicsTabBounds();
     void ApplyProvider( int provider_index, bool reset_base );
     void LoadSettings();
-    void SaveSettings() const;
+    bool SaveSettings() const;
 
     std::string BuildConfigJson( const std::string& output_dir, bool ga_mode,
-                                 bool modify_mode = false ) const;
+                                 bool modify_mode = false, bool forward_mode = false,
+                                 bool quick_model_only = false,
+                                 bool dynamics_mode = false,
+                                 bool prop_anim_mode = false ) const;
     std::string ResolveAIDir() const;
     std::string ResolvePython() const;
     std::string ResolveAgentScript() const;
@@ -74,16 +92,23 @@ protected:
     void StartVerifyKey();
     std::string CurrentProviderId() const;
     void RefreshAttachmentList();
-    void StartDesign( bool ga_mode, bool modify_mode = false );
+    void UpdateActionLabelsForTab();
+    void StartDesign( bool ga_mode, bool modify_mode = false, bool quick_model_only = false,
+                      bool dynamics_mode = false, bool prop_anim_mode = false );
     void ImportCurrentModel();
     void StopDesign();
     void OpenReport();
     void ShowMCPTutorial();
-    bool StartProcess( const std::string& command, const std::string& work_dir,
-                       std::string& error );
+    bool StartProcess( const std::string& exe_path, const std::string& command,
+                       const std::string& work_dir, bool offline_mode, std::string& error );
     void ReadProcessOutput();
+    void ShutdownWorkers( bool save_config );
+    int SafeProviderIndex() const;
 
     static void ProviderCB( Fl_Widget* w, void* data );
+    static void DomainCB( Fl_Widget* w, void* data );
+    static void MainTabCB( Fl_Widget* w, void* data );
+    static void FillExampleCB( Fl_Widget* w, void* data );
     static void FetchCB( Fl_Widget* w, void* data );
     static void UploadCB( Fl_Widget* w, void* data );
     static void ClearCB( Fl_Widget* w, void* data );
@@ -94,6 +119,7 @@ protected:
     static void BasePresetCB( Fl_Widget* w, void* data );
     static void BaseUrlInputCB( Fl_Widget* w, void* data );
     static void PostVerifyCB( void* data );
+    static void PostFetchCB( void* data );
     static void StartCB( Fl_Widget* w, void* data );
     static void GACB( Fl_Widget* w, void* data );
     static void ModifyCB( Fl_Widget* w, void* data );
@@ -105,7 +131,15 @@ protected:
     static void PostLogCB( void* data );
     static void PostStatusCB( void* data );
     static void PostFinishedCB( void* data );
+    static void FinishPollCB( void* data );
 
+    Fl_Box* m_TitleBox = nullptr;
+    Fl_Tabs* m_MainTabs = nullptr;
+    Fl_Group* m_AITabGroup = nullptr;
+    Fl_Group* m_ForwardTabGroup = nullptr;
+    Fl_Group* m_DynamicsTabGroup = nullptr;
+    AIForwardHost* m_ForwardHost = nullptr;
+    AircraftDynamicsPanel* m_DynamicsPanel = nullptr;
     Fl_Choice* m_ProviderChoice = nullptr;
     Fl_Choice* m_BasePresetChoice = nullptr;
     Fl_Input* m_BaseUrlInput = nullptr;
@@ -113,6 +147,9 @@ protected:
     Fl_Button* m_FetchButton = nullptr;
     Fl_Button* m_SaveKeyButton = nullptr;
     Fl_Input_Choice* m_ModelChoice = nullptr;
+    Fl_Choice* m_DomainChoice = nullptr;
+    Fl_Button* m_FillExampleButton = nullptr;
+    Fl_Box* m_PromptLabel = nullptr;
     Fl_Multiline_Input* m_PromptInput = nullptr;
     Fl_Button* m_UploadButton = nullptr;
     Fl_Output* m_AttachmentOutput = nullptr;
@@ -144,16 +181,31 @@ protected:
     std::map<std::string, std::string> m_ProviderKeys;
     std::map<std::string, std::string> m_ProviderBases;
     std::map<std::string, std::string> m_ProviderModels;
+    mutable bool m_ConfigDirty = false;
+    mutable bool m_DirtyProvider = false;
+    mutable std::set<std::string> m_DirtyBaseIds;
+    mutable std::set<std::string> m_DirtyModelIds;
+    mutable std::set<std::string> m_DirtyKeyIds;
+    mutable std::set<std::string> m_ErasedKeyIds;
     int m_LastProviderIndex = 0;
+    std::atomic<bool> m_CancelRpc{ false };
+    std::atomic<uint64_t> m_FetchGen{ 0 };
+    std::atomic<uint64_t> m_VerifyGen{ 0 };
     std::atomic<bool> m_VerifyRunning{ false };
     std::thread m_VerifyThread;
+    std::atomic<bool> m_FetchRunning{ false };
+    std::thread m_FetchThread;
     std::atomic<bool> m_Running{ false };
     std::atomic<bool> m_StopRequested{ false };
+    std::atomic<bool> m_FinishPending{ false };
+    std::atomic<int> m_PendingExitCode{ 0 };
     std::thread m_ReaderThread;
-    void* m_ProcessHandle = nullptr;   // HANDLE, kept void* to avoid <windows.h>
-    void* m_ReadPipe = nullptr;        // HANDLE
+    mutable std::mutex m_ProcessMutex;
+    void* m_ProcessHandle = nullptr;   // HANDLE, guarded by m_ProcessMutex
+    void* m_JobHandle = nullptr;       // HANDLE (Job Object), guarded by m_ProcessMutex
+    void* m_ReadPipe = nullptr;        // HANDLE, guarded by m_ProcessMutex
     unsigned long m_ProcessId = 0;
-    bool m_SaveKey = true;
+    bool m_AutoImportOnFinish = false;
 };
 
 #endif // AI_DESIGN_WINDOW_H

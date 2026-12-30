@@ -35,23 +35,30 @@ def main(argv: list[str]) -> int:
         sys.path.insert(0, package_parent)
 
     try:
-        from ai_design.vsp_bridge import ensure_openvsp
+        from ai_design.vsp_bridge import VSPBridge, ensure_openvsp
 
         vsp = ensure_openvsp(root)
         vsp.ClearVSPModel()
         vsp.ReadVSPFile(vsp3)
         vsp.Update()
         vsp.SetAnalysisInputDefaults("VSPAEROComputeGeometry")
-        thin_set_index = None
+        thin_set_index = VSPBridge.find_set_index_by_name(vsp, "VSPAERO_THIN")
+        has_fuselage = False
         try:
-            thin_set_index = int(vsp.GetSetIndex("VSPAERO_THIN"))
+            for gid in vsp.FindGeoms():
+                if str(vsp.GetGeomTypeName(gid)).upper() == "FUSELAGE":
+                    has_fuselage = True
+                    break
         except Exception:
-            thin_set_index = -1
+            pass
         if thin_set_index and thin_set_index > 0:
             # 仅机翼/尾翼薄面参与 VLM；机身厚体不进入升力面网格
             vsp.SetIntAnalysisInput("VSPAEROComputeGeometry", "ThinGeomSet",
                                     [int(thin_set_index)])
             vsp.SetIntAnalysisInput("VSPAEROComputeGeometry", "GeomSet", [-1])
+        elif has_fuselage:
+            print("DEGEN_ERROR 模型包含机身但缺少 VSPAERO_THIN 薄面几何集，拒绝以默认 ThinGeomSet=1 运行")
+            return 1
         result_id = vsp.ExecAnalysis("VSPAEROComputeGeometry")
         vsp.Update()
         stem = os.path.splitext(os.path.basename(vsp3))[0]
@@ -78,10 +85,13 @@ def main(argv: list[str]) -> int:
                     if os.path.isfile(source):
                         try:
                             os.replace(source, os.path.join(folder, stem + ext))
-                        except OSError:
-                            pass
-                payload["exists"]["vspgeom"] = os.path.isfile(
-                    os.path.join(folder, stem + ".vspgeom"))
+                        except OSError as exc:
+                            print(f"DEGEN_WARN 移动 {source} 失败: {exc}", file=sys.stderr)
+                payload["exists"] = {
+                    "vspgeom": os.path.isfile(os.path.join(folder, stem + ".vspgeom")),
+                    "vkey": os.path.isfile(os.path.join(folder, stem + ".vkey")),
+                    "csf": os.path.isfile(os.path.join(folder, stem + ".csf")),
+                }
         print("DEGEN_RESULT " + json.dumps(payload, ensure_ascii=True))
         return 0 if payload["exists"]["vspgeom"] else 1
     except Exception as exc:  # pragma: no cover - 子进程兜底

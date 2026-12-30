@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """Advisory aerodynamic formulas and design rules.
 
 These are not hard constraints.  The LLM/technical requirements are the design
@@ -46,20 +46,20 @@ RULES: list[dict[str, Any]] = [
         "note": "需要真实螺旋桨/电机效率曲线。", "source": "Torenbeek; Roskam",
     },
     {
-        "id": "R-RANGE-01", "category": "mission", "level": "P1", "status": "needed",
+        "id": "R-RANGE-01", "category": "mission", "level": "P1", "status": "implemented",
         "name": "电动/螺旋桨航时与航程",
         "formula": "E = eta_total * E_battery / P_req；R = V E；螺旋桨 Breguet 形式另算",
         "inputs": ["E_battery", "eta_total", "P_req", "V"], "outputs": ["E", "R"],
-        "note": "必须扣除电池可用深度、附件功率和爬升/备份能量。",
+        "note": "已在 mission_sizing.py 实现可用能源质量与电池/燃油航时航程闭合估算。",
         "source": "Raymer; Torenbeek",
     },
     # ---------------- wing ----------------
     {
         "id": "R-LIFT-01", "category": "wing", "level": "P0", "status": "partial",
         "name": "有限翼升力线斜率",
-        "formula": "CL_alpha = 2*pi*AR / (2 + sqrt(AR^2 beta^2/eta^2 + 4))（DATCOM 形式）",
-        "inputs": ["AR", "beta=sqrt(1-M^2)", "eta"], "outputs": ["CL_alpha"],
-        "note": "低速小后掠可用简化式；大后掠/低展弦比需面元或风洞。", "source": "USAF DATCOM; Raymer",
+        "formula": "CL_alpha = 2*pi*AR / (2 + sqrt(4 + (AR^2 * beta^2 / eta^2) * (1 + tan^2(Lambda_c/2) / beta^2)))（USAF DATCOM）",
+        "inputs": ["AR", "beta=sqrt(1-M^2)", "eta", "Lambda_c/2"], "outputs": ["CL_alpha"],
+        "note": "含半弦后掠角修正；大后掠/低展弦比或高马赫需面元/CFD 复核。", "source": "USAF DATCOM; Raymer",
     },
     {
         "id": "R-LIFT-02", "category": "wing", "level": "P0", "status": "partial",
@@ -83,32 +83,32 @@ RULES: list[dict[str, Any]] = [
         "note": "e 需从极曲线拟合；低速大 AR 可用 0.7~0.9 作初值。", "source": "Raymer; Hoerner",
     },
     {
-        "id": "R-DRAG-02", "category": "drag", "level": "P1", "status": "needed",
+        "id": "R-DRAG-02", "category": "drag", "level": "P1", "status": "implemented",
         "name": "部件阻力积累（CD0 buildup）",
         "formula": "CD0 = Σ(Cf_i * S_wet_i * FF_i * IF_i) / S_ref + CD_misc",
         "inputs": ["部件湿面积", "Cf", "形状因子 FF", "干扰因子 IF", "S_ref"], "outputs": ["CD0"],
-        "note": "至少覆盖机身、机翼、尾翼、起落架、附件；需要湿面积/干扰因子数据。", "source": "Hoerner, Fluid-Dynamic Drag; Raymer",
+        "note": "已在 aero_corrections.py 实现机翼/机身/尾翼/小翼/鸭翼/后翼及杂项阻力积累估算。", "source": "Hoerner, Fluid-Dynamic Drag; Raymer",
     },
     {
-        "id": "R-DRAG-03", "category": "drag", "level": "P1", "status": "needed",
+        "id": "R-DRAG-03", "category": "drag", "level": "P1", "status": "implemented",
         "name": "摩擦系数与雷诺数",
-        "formula": "Cf = 0.455/(log10(Re))^2.58 - 1700/Re（Prandtl-Schlichting，湍流）",
-        "inputs": ["Re", "粗糙度"], "outputs": ["Cf"],
-        "note": "层流/转捩位置、表面粗糙度需说明；不能默认全湍流或全层流。", "source": "Hoerner; Schlichting",
+        "formula": "层流 Cf = 1.328/sqrt(Re)；全湍流 Cf = 0.455/((log10(Re))^2.58 * (1 + 0.144*M^2)^0.65)；转捩混合按 Re_tr 加权",
+        "inputs": ["Re", "M", "转捩位置"], "outputs": ["Cf"],
+        "note": "低雷诺数无人机（Re < 5e5）不可直接套用减 1700/Re 的过渡式（Re < 1.2e5 会为负）。", "source": "Hoerner; Raymer; Schlichting",
     },
     {
-        "id": "R-DRAG-04", "category": "drag", "level": "P1", "status": "needed",
-        "name": "配平阻力与爬升阻力",
-        "formula": "CD_trim = CD0 + CD_i + CD_control + CD_misc；爬升需加 2D/(rho V^2 S)",
-        "inputs": ["CD", "CL_trim", "control_deflection"], "outputs": ["CD_trim"],
+        "id": "R-DRAG-04", "category": "drag", "level": "P1", "status": "partial",
+        "name": "配平阻力与爬升推力需求",
+        "formula": "CD_trim = CD0 + CD_i + CD_control + CD_misc；稳态爬升 T/W = CD/CL + sin(gamma) = q*CD/(W/S) + ROC/V",
+        "inputs": ["CD", "CL_trim", "ROC", "V", "control_deflection"], "outputs": ["CD_trim", "T/W_climb"],
         "note": "没有真实配平就不能把极曲线阻力当作任务阻力。", "source": "Roskam; Torenbeek",
     },
     {
-        "id": "R-DRAG-05", "category": "drag", "level": "P1", "status": "needed",
+        "id": "R-DRAG-05", "category": "drag", "level": "P1", "status": "implemented",
         "name": "压缩性阻力上升（低速机可略）",
         "formula": "M_crit、CD_wave 近似；或 Prandtl-Glauert/Korn 修正",
         "inputs": ["M", "M_crit", "sweep", "airfoil"], "outputs": ["CD_compress"],
-        "note": "仅在设计 Mach > 0.3 时启用；低速无人机可标注不适用。", "source": "DATCOM; Raymer",
+        "note": "已在 aero_corrections.py 实现 Korn 临界马赫数与高亚音速波阻估算。", "source": "DATCOM; Raymer",
     },
     # ---------------- tail ----------------
     {
@@ -176,33 +176,33 @@ RULES: list[dict[str, Any]] = [
         "note": "当前只有粗略经验值；需要舵面几何、铰链力矩和限位。", "source": "DATCOM; Roskam",
     },
     {
-        "id": "R-STAB-05", "category": "stability", "level": "P1", "status": "needed",
+        "id": "R-STAB-05", "category": "stability", "level": "P1", "status": "partial",
         "name": "配平与重心包线",
         "formula": "ΣM_CG=0；按装载/燃油/载荷组合求 CG 包线并复算配平",
         "inputs": ["component masses", "arm", "payload/fuel"], "outputs": ["CG envelope", "trim state"],
-        "note": "没有质量布置和配平，不得宣称静稳定或任务性能。", "source": "Roskam; Torenbeek",
+        "note": "已实现设计重心处零舵偏配平分析（CM0/CM_cruise/CL_trim），完整装载重心包线需结构重量细化。", "source": "Roskam; Torenbeek",
     },
     # ---------------- performance ----------------
     {
-        "id": "R-PERF-01", "category": "performance", "level": "P1", "status": "needed",
+        "id": "R-PERF-01", "category": "performance", "level": "P1", "status": "implemented",
         "name": "起飞/着陆滑跑距离",
-        "formula": "S_g ≈ V_LOF^2/(2 a_mean) + 空中段；a_mean = g(T/W - mu - CD/mu CL)",
-        "inputs": ["T/W", "W/S", "CL", "mu", "rho", "V"], "outputs": ["takeoff/landing distance"],
-        "note": "需要推力/升力/阻力随速度变化与刹车/反推假设。", "source": "Raymer; Roskam",
+        "formula": "S_g ≈ V_LOF^2/(2 a_mean)；a_mean = g * [T/W - mu - (q/(W/S))*(CD - mu*CL)]（Raymer，取 0.7*V_LOF 评估）",
+        "inputs": ["T/W", "W/S", "CL", "CD", "mu", "rho", "V_LOF"], "outputs": ["takeoff/landing distance"],
+        "note": "升力减小地面摩擦（-mu*CL 变号为 +mu*CL 利好），需结合跑道坡度与推力随速衰减修正。", "source": "Raymer; Roskam",
     },
     {
-        "id": "R-PERF-02", "category": "performance", "level": "P1", "status": "needed",
+        "id": "R-PERF-02", "category": "performance", "level": "P1", "status": "implemented",
         "name": "爬升率与升限",
         "formula": "ROC = (P_avail - P_req)/W；绝对升限由 ROC→0 求",
         "inputs": ["P_avail", "P_req", "W"], "outputs": ["ROC", "ceiling"],
-        "note": "需按高度更新 rho/P_avail，不能只用海平面值。", "source": "Torenbeek; Raymer",
+        "note": "已在 mission_sizing.py 按 ISA 高度密度实现爬升 T/W 与功率需求校核。", "source": "Torenbeek; Raymer",
     },
     {
-        "id": "R-PERF-03", "category": "performance", "level": "P1", "status": "needed",
+        "id": "R-PERF-03", "category": "performance", "level": "P1", "status": "implemented",
         "name": "盘旋/过载与失速边界",
         "formula": "n = 1/cos(phi)；turn radius R = V^2/(g sqrt(n^2-1))；受 CLmax 限制",
         "inputs": ["V", "phi", "CLmax", "W/S"], "outputs": ["turn rate/radius", "n_limit"],
-        "note": "结构限制过载和升力限制需同时检查。", "source": "Raymer; Roskam",
+        "note": "已在 mission_sizing.py 实现稳盘坡度过载翼载上限约束。", "source": "Raymer; Roskam",
     },
     {
         "id": "R-PERF-04", "category": "performance", "level": "P2", "status": "needed",

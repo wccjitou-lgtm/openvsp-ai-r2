@@ -1,0 +1,17 @@
+src/gui_and_draw/AIDesignWindow.h
+src/gui_and_draw/AIDesignWindow.cpp
+src/gui_and_draw/AIForwardPanels.h
+src/gui_and_draw/AIForwardPanels.cpp
+src/gui_and_draw/MainVSPScreen.h
+src/gui_and_draw/MainVSPScreen.cpp
+src/gui_and_draw/GuiLanguageSettings.h
+src/gui_and_draw/GuiLanguageSettings.cpp
+src/gui_and_draw/CMakeLists.txt
+src/vsp/CMakeLists.txt
+src/vsp/vsp.rc
+src/vsp/main.cpp
+src/vsp/common.cpp
+src/vsp/GuiStartupOptions.h
+src/vsp/GuiStartupOptionsTests.cpp
+src/geom_core/Airfoil.cpp
+src/geom_core/Vehicle.cpp

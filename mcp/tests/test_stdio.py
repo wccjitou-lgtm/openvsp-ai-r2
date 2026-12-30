@@ -36,7 +36,7 @@ SERVER = MCP_DIR / "openvsp_mcp_server.py"
 WORKDIR = Path(os.environ.get("OPENVSP_MCP_WORKDIR")
                or (HERE / ("_workdir_%d" % os.getpid()))).resolve()
 
-DEFAULT_ROOT = r"<OPENVSP_ROOT>"
+DEFAULT_ROOT = r"D:\Zcoding\OpenVSP-3.51.3-win64"
 OPENVSP_ROOT = os.environ.get("OPENVSP_ROOT") or DEFAULT_ROOT
 PYTHON = os.environ.get("OPENVSP_PYTHON") or sys.executable
 
@@ -618,6 +618,93 @@ class StdioServerTest(unittest.TestCase):
             time.sleep(0.1)
         self.assertIsNotNone(client.proc.poll(), "shutdown 后服务器进程未退出")
         self.assertEqual(client.proc.returncode, 0, client.stderr_tail())
+
+
+class McpServerHelpersUnitTest(unittest.TestCase):
+    """Fast in-process unit tests for MCP server P0/P1 helpers."""
+
+    @classmethod
+    def setUpClass(cls):
+        if str(MCP_DIR) not in sys.path:
+            sys.path.insert(0, str(MCP_DIR))
+        import openvsp_mcp_server as srv
+        cls.srv = srv
+
+    def test_adapt_analysis_and_reference_for_ai(self):
+        analysis = {
+            "rows": [{"alpha_deg": 2.0, "beta_deg": 0.0, "CL": 0.35, "CD": 0.025, "Cm": -0.02}],
+            "reference": {"S_ref": 1.2, "b_ref": 3.1, "c_ref": 0.4, "xcg": 0.55},
+            "flow": {"vinf": 25.0, "rho": 1.225, "mach": 0.07},
+            "summary": {
+                "CL_max": 1.15, "LD_max": 16.2, "CD0_estimated": 0.022,
+                "CL_alpha_per_rad": 4.9, "alpha_at_CL_max_deg": 12.0,
+                "alpha_at_LD_max_deg": 4.0, "alpha_zero_lift_deg": -2.0,
+                "beta_sweep": {"Cn_beta_per_rad": 0.042, "CY_beta_per_rad": -0.31},
+            },
+            "stability": {
+                "SM": 0.11, "X_np_m": 0.594,
+                "derivatives": {"CL_alpha_per_rad": 4.9, "Cm_alpha_per_rad": -0.54},
+            },
+        }
+        adapted = self.srv._adapt_analysis_for_ai(analysis)
+        self.assertEqual(adapted["rows"][0]["CLtot"], 0.35)
+        self.assertEqual(adapted["reference"]["sref_m2"], 1.2)
+        self.assertEqual(adapted["flow"]["velocity_ms"], 25.0)
+        self.assertEqual(adapted["aero"]["ld_max"], 16.2)
+        self.assertEqual(adapted["aero"]["cd0_estimate"], 0.022)
+        self.assertEqual(adapted["stability"]["static_margin"], 0.11)
+        self.assertEqual(adapted["stability"]["neutral_point_m"], 0.594)
+        self.assertEqual(adapted["stability"]["derivatives"]["cm_alpha_per_rad"], -0.54)
+        self.assertEqual(adapted["stability"]["derivatives"]["cn_beta_per_rad"], 0.042)
+
+    def test_polar_summary_filters_nonzero_beta(self):
+        rows = [
+            {"alpha_deg": 0.0, "beta_deg": 0.0, "CL": 0.10, "CD": 0.020, "LD": 5.0, "Cm": 0.01},
+            {"alpha_deg": 4.0, "beta_deg": 0.0, "CL": 0.50, "CD": 0.032, "LD": 15.6, "Cm": -0.03},
+            {"alpha_deg": 8.0, "beta_deg": 0.0, "CL": 0.90, "CD": 0.060, "LD": 15.0, "Cm": -0.07},
+            # Nonzero sideslip row should be ignored by longitudinal summary
+            {"alpha_deg": 4.0, "beta_deg": 10.0, "CL": 9.99, "CD": 0.500, "LD": 20.0, "Cm": 5.0},
+        ]
+        summary = self.srv._polar_summary(rows, {"S_ref": 1.2, "b_ref": 3.1, "c_ref": 0.4, "xcg": 0.5})
+        self.assertEqual(summary["n_points"], 3)
+        self.assertAlmostEqual(summary["CL_max"], 0.90, places=3)
+
+    def test_report_blocks_geometry_table_not_duplicated(self):
+        report = {
+            "generated_at": "2026-01-01T00:00:00",
+            "spec": {"name": "test"},
+            "geometry": [
+                {"name": "Wing", "type": "Wing", "params": {"span_m": 3.0, "area_m2": 1.2}},
+                {"name": "HTail", "type": "Wing", "params": {"span_m": 0.9, "area_m2": 0.2}},
+                {"name": "VTail", "type": "Wing", "params": {"span_m": 0.5, "area_m2": 0.1}},
+                {"name": "Fuselage", "type": "Pod", "params": {"length_m": 1.5}},
+            ],
+            "reference": {"S_ref": 1.2},
+            "analysis": {},
+            "metrics": {},
+            "notes": [],
+        }
+        blocks = self.srv._report_blocks(report)
+        geom_tables = [b for b in blocks if b[0] == "table" and b[1] == ["名称", "类型", "关键参数"]]
+        self.assertEqual(len(geom_tables), 1)
+        self.assertEqual(len(geom_tables[0][2]), 4)
+
+    def test_normalise_spec_five_layouts(self):
+        cfg = self.srv.resolve_config()
+        engine = self.srv.Engine(cfg)
+        for layout in ("conventional", "vtail", "flying_wing", "canard", "tandem"):
+            spec = engine._normalise_spec({
+                "name": "test_" + layout,
+                "configuration": layout,
+                "S_ref": 1.5,
+                "AR": 9.0,
+                "tail_dihedral": -35.0,
+                "winglet_enabled": True,
+                "canard_area_ratio": 0.20,
+                "tandem_area_ratio": 0.85,
+            })
+            self.assertEqual(spec["configuration"], layout)
+            self.assertFalse(any("未知 spec 字段" in w for w in spec["_warnings"]), spec["_warnings"])
 
 
 def main():

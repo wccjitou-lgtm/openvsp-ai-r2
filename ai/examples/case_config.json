@@ -1,0 +1,29 @@
+{
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com",
+  "api_key": "",
+  "api_key_env": "OPENVSP_AI_API_KEY",
+  "model": "deepseek-flash",
+  "mode": "offline",
+  "max_iterations": 8,
+  "temperature": 0.3,
+  "output_dir": "outputs/case_demo",
+  "template": "templates/design_report_template.docx",
+  "title": "基于上传案例的改型设计报告",
+  "prompt": "在现有案例基础上修改设计：将展弦比调整为 11.0，后掠角改为 6 度，机身加长 10%，其余参数保持与案例一致，静稳定裕度仍取 10%。",
+  "case_model": "case_demo/baseline_case.vsp3",
+  "design": {
+    "aoa_start": -4.0,
+    "aoa_end": 10.0,
+    "aoa_npts": 8,
+    "wake_iters": 3,
+    "n_cpu": 4,
+    "stability": true,
+    "beta_list": [0.0]
+  },
+  "vsp": {
+    "openvsp_root": "D:\\Zcoding\\OpenVSP-3.51.3-win64",
+    "timeout_s": 300,
+    "export_formats": ["vsp3", "stl", "csv"]
+  }
+}

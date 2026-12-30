@@ -1,9 +1,11 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """独立分析运行仓库：run 目录、输入指纹和 manifest。"""
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -33,18 +35,34 @@ class RunStore:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def new_run(self, kind: str = "analysis") -> tuple[str, Path]:
+        safe_kind = re.sub(r"[^A-Za-z0-9_-]+", "_", str(kind or "analysis")).strip("_") or "analysis"
         stamp = datetime.now().astimezone().strftime("%Y%m%dT%H%M%S")
-        run_id = f"{kind}-{stamp}-{uuid.uuid4().hex[:8]}"
-        run_dir = self.root / "runs" / run_id
+        run_id = f"{safe_kind}-{stamp}-{uuid.uuid4().hex[:8]}"
+        runs_root = (self.root / "runs").resolve()
+        run_dir = (runs_root / run_id).resolve()
+        if runs_root not in run_dir.parents:
+            raise ValueError(f"非法 run_id 路径: {kind!r}")
         run_dir.mkdir(parents=True, exist_ok=False)
         return run_id, run_dir
 
     @staticmethod
     def write_json(run_dir: str | Path, name: str, payload: Any) -> Path:
-        path = Path(run_dir) / name
+        base = Path(run_dir).resolve()
+        path = (base / name).resolve()
+        if path != base and base not in path.parents:
+            raise ValueError(f"非法 JSON 输出路径: {name!r}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2,
-                                   default=str), encoding="utf-8")
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2,
+                                      default=str), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
         return path
 
     @staticmethod
