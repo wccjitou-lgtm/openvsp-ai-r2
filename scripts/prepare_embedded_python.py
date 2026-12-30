@@ -31,7 +31,9 @@ def main() -> int:
         archive.extractall(TARGET)
     pth = TARGET / "python313._pth"
     pth.write_text(
-        "python313.zip\n.\n..\\..\\python\\openvsp\nLib\\site-packages\nimport site\n",
+        "python313.zip\n.\n..\\..\\python\\utilities\n..\\..\\python\\degen_geom\n"
+        "..\\..\\python\\openvsp\n\n# Uncomment to run site.main() automatically\n"
+        "#import site\nLib\\site-packages\n",
         encoding="utf-8",
     )
     site = TARGET / "Lib" / "site-packages"

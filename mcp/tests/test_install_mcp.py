@@ -28,7 +28,12 @@ INSTALLER = MCP_DIR / "install_mcp.py"
 SERVER = MCP_DIR / "openvsp_mcp_server.py"
 PYTHON = sys.executable
 
-DEFAULT_OPENVSP_ROOT = r"D:\Zcoding\OpenVSP-3.51.3-win64"
+_BUNDLED_ROOT = MCP_DIR.parent
+DEFAULT_OPENVSP_ROOT = (
+    str(_BUNDLED_ROOT)
+    if (_BUNDLED_ROOT / "vspaero.exe").is_file()
+    else (os.environ.get("OPENVSP_V31_ROOT") or r"D:\Zcoding\OpenVSP-3.51.3-win64")
+)
 OPENVSP_ROOT = os.environ.get("OPENVSP_ROOT") or DEFAULT_OPENVSP_ROOT
 if not Path(OPENVSP_ROOT, "vspaero.exe").is_file():
     pytestmark = pytest.mark.skip(

@@ -2,26 +2,25 @@
 
 **GitHub 开源仓库：** https://github.com/wccjitou-lgtm/openvsp-ai-r2
 
-> 当前版本：`OpenVSP AI V3.1`（版本号 `V3.1`，Windows x64，主程序文件版本 `3.51.3.5`），2026-12-25 本地构建。
+> 当前版本：`OpenVSP AI V3.1`（版本号 `V3.1`，Windows x64，主程序文件版本 `3.51.3.5`），2026-12-31 本地构建。
 
 ## V3.1 交付物
 
 | 产物 | 大小 | SHA-256 |
 |---|---:|---|
-| [便携 ZIP](dist/OpenVSP-AI-V3.1-Portable.zip) · [校验文件](dist/OpenVSP-AI-V3.1-Portable.zip.sha256) | 137,042,639 字节 | `73508920b34a4d405f3ff773a8de09e0901c10d7205a72d1edd384545747509e` |
-| [Windows 安装程序](dist/installer/OpenVSP-AI-V3.1-Setup.exe) · [校验文件](dist/installer/OpenVSP-AI-V3.1-Setup.exe.sha256) | 85,169,652 字节 | `5d42b5050889c151b7896d610a0bfb45e7fc7998dc284dec54c2a8af0a70dff5` |
-| [便携版主程序](dist/OpenVSP-AI-V3.1/vsp.exe) | 20,168,192 字节 | `be596f0f63d09e6271ee1b534a02877ab19aa0d1816def11570e73249406f0ca` |
+| [便携 ZIP](dist/OpenVSP-AI-V3.1-Portable.zip) · [校验文件](dist/OpenVSP-AI-V3.1-Portable.zip.sha256) | 137,877,535 字节 | `44ff39fd2c047c883a85ebc5cb6b128a876e44718483d1775df51d470296418d` |
+| [Windows 安装程序](dist/installer/OpenVSP-AI-V3.1-Setup.exe) · [校验文件](dist/installer/OpenVSP-AI-V3.1-Setup.exe.sha256) | 85,679,001 字节 | `03d83c0a73b78bce7afe651bc4c9e97963d818cddf8b12c801c58c81ab2cb6ee` |
+| [便携版主程序](dist/OpenVSP-AI-V3.1/vsp.exe) | 20,172,800 字节 | `8a4ee380eac1f1176ad3bbfcd5f1174e079bc92b74f59874e358379d10903134` |
 
-本版将软件名称与产品版本号统一更新为 **`OpenVSP AI V3.1`** / **`V3.1`**，完整保留 R3 对 [R2.3 功能审查与测试报告](docs/29-R2.3-功能审查与测试报告.md) 全部问题（B01–B04、H01–H08、C01–C06）及复审补充项的修复。详见 [V3.1 版本说明](docs/31-V3.1-版本说明.md) 与源码补丁 `patches/v3.1-ui.patch`。
+本版将软件名称与产品版本号统一更新为 **`OpenVSP AI V3.1`** / **`V3.1`**，完整保留 R3 对 [R2.3 功能审查与测试报告](docs/29-R2.3-功能审查与测试报告.md) 全部问题（B01–B04、H01–H08、C01–C06）及复审补充项的修复，并完成 2026-12-31 全功能端到端实测与跨电脑纯净 Windows 安装加固。详见 [V3.1 版本说明](docs/31-V3.1-版本说明.md) 与源码补丁 `patches/v3.1-ui.patch`。
 
 安装器使用独立 AppId（`{A4D81F32-6B5C-4E9A-8D17-2F3C5E7B9031}`）与默认目录 `%LOCALAPPDATA%\Programs\OpenVSP AI V3.1`，新增严格等值归属保护的 `OPENVSP_V31_ROOT` / `OPENVSP_V31_VERSION`。
 
 ## V3.1 验证摘要
 
-- VS 2022 x64 Release 编译 `vsp.exe`（`ProductName=OpenVSP AI V3.1`、`ProductVersion=V3.1`、`FileVersion=3.51.3.5`）、便携包与 Inno Setup 6.7.3 安装程序全部通过；ZIP CRC（5520 条目 / 0 错误）、`.sha256` 校验文件及 `package-manifest.json`（`OpenVSP AI V3.1` / `V3.1`）全部匹配，包内 `.pyc` 数量为 `0`。
-- `ai/tests/test_r22_llm_contract.py`（含 `PRODUCT_VERSION == "V3.1"` 契约）：**25 passed in 1.55s**；内置 Python `--version` 输出 `OpenVSP AI V3.1 | ai_design_agent.py 1.5.0`。
-- 通过 `explorer.exe` 启动便携版 `vsp.exe` 后持续运行，窗口标题显示 `OpenVSP AI V3.1     Unnamed.vsp3`。
-- 未重跑整套 410 条 AI 回归、MCP 回归与实际安装/卸载流程（仅变更名称与版本号元数据及标题文案，核心逻辑与 R3 一致）。
+- VS 2022 x64 Release 编译 `vsp.exe`（`ProductName=OpenVSP AI V3.1`、`ProductVersion=V3.1`、`FileVersion=3.51.3.5`）、便携包与 Inno Setup 6.7.3 安装程序全部通过；ZIP CRC（5532 条目 / 0 错误）、`.sha256` 校验文件及 `package-manifest.json`（`OpenVSP AI V3.1` / `V3.1`）全部匹配，包内 `.pyc` 数量为 `0`。
+- 全套自动化测试（`ai/tests` 418 项 + `mcp/tests` 40 项 + `test_stdio.py --full` 25 项）与 30+ 端到端任务全部通过。
+- 在模拟纯净中文路径、剥离系统开发环境变量与预置翼型库的 Windows 环境中完成静默安装、6 进程并发初始化、整机/螺旋桨/翼型全领域运行、MCP 自测与静默卸载全流程验证。
 
 ---
 

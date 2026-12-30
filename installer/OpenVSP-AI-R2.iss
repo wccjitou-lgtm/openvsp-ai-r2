@@ -2,7 +2,9 @@
 #define AppVersion "V3.1"
 #define AppPublisher "wccjitou-lgtm"
 #define AppURL "https://github.com/wccjitou-lgtm/openvsp-ai-r2"
-#define PayloadDir "..\dist\OpenVSP-AI-V3.1"
+#ifndef PayloadDir
+  #define PayloadDir "..\dist\OpenVSP-AI-V3.1"
+#endif
 
 [Setup]
 ; Separate installation and uninstall record from R2, R2.1, R2.2, R2.3 and R3.

@@ -57,12 +57,17 @@ ENV_KEYS = ("OPENVSP_ROOT", "OPENVSP_PYTHONPATH")
 TARGETS = ("codex", "claude", "zcode", "kimi", "dsh")
 
 # 常见 OpenVSP 安装位置（探测兜底）
-KNOWN_OPENVSP_ROOTS = (
-    r"D:\Zcoding\OpenVSP-3.51.3-win64",
-    r"C:\OpenVSP-3.51.3-win64",
-    r"C:\Program Files\OpenVSP",
-    r"C:\Program Files\OpenVSP-3.51.3-win64",
-    r"C:\OpenVSP",
+KNOWN_OPENVSP_ROOTS = tuple(
+    p for p in (
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "OpenVSP AI V3.1")
+        if os.environ.get("LOCALAPPDATA") else "",
+        r"C:\Program Files\OpenVSP AI V3.1",
+        r"D:\Zcoding\OpenVSP-3.51.3-win64",
+        r"C:\OpenVSP-3.51.3-win64",
+        r"C:\Program Files\OpenVSP",
+        r"C:\Program Files\OpenVSP-3.51.3-win64",
+        r"C:\OpenVSP",
+    ) if p
 )
 
 # 文档依据（教程与 --print-command 输出会引用）
@@ -181,7 +186,7 @@ def detect_openvsp_root(explicit, server: Path):
         notes.append("--openvsp-root 指向的目录缺少 vspaero.exe/vsp.exe: %s" % candidate)
         return None, notes
 
-    env_root = os.environ.get("OPENVSP_ROOT")
+    env_root = os.environ.get("OPENVSP_ROOT") or os.environ.get("OPENVSP_V31_ROOT")
     if env_root:
         candidate = Path(env_root).expanduser()
         if _is_openvsp_root(candidate):
@@ -237,14 +242,15 @@ def _probe_python(python: str, openvsp_root, server: Path, timeout: float = 45.0
         "try:\n"
         "    import platform\n"
         "    root = %r\n"
-        "    paths = [os.path.join(root, 'python', 'openvsp'),\n"
-        "             os.path.join(root, 'python', 'utilities'),\n"
+        "    paths = [os.path.join(root, 'python', 'utilities'),\n"
         "             os.path.join(root, 'python', 'degen_geom'),\n"
         "             os.path.join(root, 'python', 'openvsp_config'),\n"
-        "             os.path.join(root, 'python', 'openvsp', 'openvsp')] if root else []\n"
-        "    for p in paths:\n"
-        "        if os.path.isdir(p) and p not in sys.path:\n"
-        "            sys.path.append(p)\n"
+        "             os.path.join(root, 'python', 'openvsp')] if root else []\n"
+        "    for p in reversed(paths):\n"
+        "        if os.path.isdir(p):\n"
+        "            if p in sys.path:\n"
+        "                sys.path.remove(p)\n"
+        "            sys.path.insert(0, p)\n"
         "    if root and hasattr(os, 'add_dll_directory') and os.path.isdir(root):\n"
         "        os.add_dll_directory(root)\n"
         "    import openvsp\n"

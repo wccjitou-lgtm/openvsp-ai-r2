@@ -36,7 +36,7 @@
     "beta_list": [0.0]
   },
   "vsp": {
-    "openvsp_root": "D:\\Zcoding\\OpenVSP-3.51.3-win64",
+    "openvsp_root": "",
     "timeout_s": 300,
     "export_formats": ["vsp3", "stl", "csv"]
   }

@@ -31,7 +31,7 @@ DIST_NAME = "OpenVSP-AI-V3.1"
 OVERLAY = R2 / "patches" / "source-changes"
 PATCH_NAME = "v3.1-ui.patch"
 BUILD_DATE = datetime.now().strftime("%Y-%m-%d")
-DIST = R2 / "dist"
+DIST = Path(os.environ.get("OPENVSP_PACKAGE_DIST_DIR") or (R2 / "dist"))
 STAGE = DIST / DIST_NAME
 ZIP_BASE = DIST / f"{DIST_NAME}-Portable"
 
@@ -51,7 +51,7 @@ IGNORE_KEEP_TESTS = shutil.ignore_patterns(
 
 IGNORE_DOCS = shutil.ignore_patterns(
     "__pycache__", "*.pyc", "*.pyo", "_scratch", ".pytest_cache",
-    "_qa", "pdf_pages", "opt_plan_pages", "*.tmp", "*.log",
+    "_qa", "pdf_pages", "opt_plan_pages", "*.tmp", "*.log", "~$*", "33-*",
 )
 
 IGNORE_VALIDATION = shutil.ignore_patterns(
@@ -150,8 +150,12 @@ def main() -> int:
             exe_src = api_bin_dir / exe_name
             if exe_src.is_file():
                 shutil.copy2(exe_src, STAGE / "python" / "openvsp" / "openvsp" / exe_name)
-        # Keep the bundled Python API/viewer consistent with the fixed GUI build.
+        # Keep the bundled Python API/viewer consistent with the fixed GUI build,
+        # and copy MSVC/OpenMP runtime DLLs alongside vspaero.exe so clean PCs without
+        # global VC++ Redistributable (including non-ASCII install paths) always launch.
         shutil.copy2(NEW_VIEWER, STAGE / "python" / "openvsp" / "openvsp" / "vspviewer.exe")
+        for dll_p in STAGE.glob("*.dll"):
+            shutil.copy2(dll_p, STAGE / "python" / "openvsp" / "openvsp" / dll_p.name)
 
         # H05: patch openvsp/__init__.py setup_vspaero_path() so non-ASCII install dirs
         # stage VSPAERO binaries into a pure-ASCII cache dir instead of failing/crashing.
@@ -194,6 +198,12 @@ def main() -> int:
                 "                            or os.path.getsize(dst_f) != os.path.getsize(src_f)\n"
                 "                            or int(os.path.getmtime(dst_f)) != int(os.path.getmtime(src_f))):\n"
                 "                        shutil.copy2(src_f, dst_f)\n"
+                "            for fn in os.listdir(base_dir):\n"
+                "                if fn.lower().endswith('.dll'):\n"
+                "                    sf = os.path.join(base_dir, fn)\n"
+                "                    df = os.path.join(dst, fn)\n"
+                "                    if os.path.isfile(sf) and not os.path.isfile(df):\n"
+                "                        shutil.copy2(sf, df)\n"
                 "            if dst.isascii() and CheckForVSPAERO(dst):\n"
                 "                SetVSPAEROPath(dst)\n"
                 "                return\n"
@@ -202,9 +212,66 @@ def main() -> int:
             )
             init_norm = init_txt.replace("\r\n", "\n")
             if old_setup in init_norm:
-                init_py.write_text(init_norm.replace(old_setup, new_setup), encoding="utf-8", newline="\n")
+                init_norm = init_norm.replace(old_setup, new_setup)
             else:
                 print("WARN: setup_vspaero_path block not found in", init_py)
+            # H06: serialize CheckForVSPAERO() across processes. Concurrent imports of the
+            # openvsp module (GUI job + MCP + GA) crash with a native sharing violation
+            # (exit 0xC0000409, "The process cannot access the file ...").
+            old_call = (
+                "if ignore_imports or not (load_facade or load_multi_facade):\n"
+                "    setup_vspaero_path()\n"
+            )
+            new_call = (
+                "def _vspaero_check_lock(timeout_s=90.0):\n"
+                "    import tempfile, time\n"
+                "    try:\n"
+                "        fh = open(os.path.join(tempfile.gettempdir(), 'openvsp_check_vspaero.lock'), 'a+b')\n"
+                "    except OSError:\n"
+                "        return None\n"
+                "    try:\n"
+                "        import msvcrt\n"
+                "    except ImportError:\n"
+                "        return fh\n"
+                "    deadline = time.time() + timeout_s\n"
+                "    while True:\n"
+                "        try:\n"
+                "            fh.seek(0)\n"
+                "            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)\n"
+                "            return fh\n"
+                "        except OSError:\n"
+                "            if time.time() > deadline:\n"
+                "                fh.close()\n"
+                "                return None\n"
+                "            time.sleep(0.05)\n"
+                "\n\n"
+                "def _vspaero_check_unlock(fh):\n"
+                "    if fh is None:\n"
+                "        return\n"
+                "    try:\n"
+                "        import msvcrt\n"
+                "        fh.seek(0)\n"
+                "        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    try:\n"
+                "        fh.close()\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "\n\n"
+                "if ignore_imports or not (load_facade or load_multi_facade):\n"
+                "    _vsp_lock_fh = _vspaero_check_lock()\n"
+                "    try:\n"
+                "        setup_vspaero_path()\n"
+                "    finally:\n"
+                "        _vspaero_check_unlock(_vsp_lock_fh)\n"
+                "        del _vsp_lock_fh\n"
+            )
+            if old_call in init_norm:
+                init_norm = init_norm.replace(old_call, new_call)
+            elif "_vspaero_check_lock" not in init_norm:
+                print("WARN: setup_vspaero_path() call not found in", init_py)
+            init_py.write_text(init_norm, encoding="utf-8", newline="\n")
 
         # C03: fix NumPy 2.x scalar conversion in vsp_airfoils.py (kulfanAirfoil)
         vsp_af_py = STAGE / "python" / "vsp_airfoils" / "vsp_airfoils" / "vsp_airfoils.py"
@@ -268,6 +335,7 @@ def main() -> int:
         "date": BUILD_DATE,
         "changes": [
             "V3.1：软件名称与版本号统一更新为 OpenVSP AI V3.1 / V3.1（基于 R3 全部修复构建，详见 docs/30、docs/31）。",
+            "V3.1 全功能实测修复：消除便携/安装版 openvsp/utilities 循环导入；为 CheckForVSPAERO 增加跨进程锁修复并发崩溃；修复翼型缓存并发写入竞争；修复继续修改翼展目标与相对修改词解析；增加 VSPAERO .stab 发散一致性校验与极曲线斜率降级；消除默认示例提示词与五类正向预设的失速/翼展需求冲突；跨电脑纯净安装兼容性加固（随附完整 VC++/OpenMP 运行库至非 ASCII 求解器缓存目录、支持只读安装目录自动切换可写工作区）。",
             "B01-B04：修复螺旋桨“不小于”反向解析、整机硬约束/冲突聚合与报告操作符、翼型设计迎角单点补算与排名校验、发散滚转特征根与时程方程一致。",
             "H01-H08：修复 GA tail_scale 双重相乘、连续修改 spec 丢失、螺旋桨马赫数海拔继承、后缘襟翼折返自交及导出一致、MCP 中文路径 ASCII 暂存、MCP 返回最终 model 路径、极线非有限附属列置空保留主指标、未修改窗口关闭覆盖并发配置。",
             "C01-C06：独立 AppId 与严格注册表环境变量归属保护、内置 Python degen_geom/utilities 路径与 MCP 提示修正、vsp_airfoils NumPy 2.x 兼容、移除不存在的 stlb 导出格式、修复 5 个原生样例脚本、更新 UI 截图脚本与 MCP 测试超时清理。",

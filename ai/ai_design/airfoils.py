@@ -14,6 +14,7 @@ import math
 import os
 import re
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -480,17 +481,51 @@ def write_selig_dat(name: str, out_dir: str | Path) -> str:
         if idx == 0 and abs(x) < 1e-6:
             continue
         lines.append(f"{x:.6f} {y:.6f}")
-    tmp = path.with_suffix(f".dat.tmp-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:6]}")
+    data = ("\n".join(lines) + "\n").encode("ascii", errors="replace")
+    publish_cached_file(path, data)
+    return str(path)
+
+
+def publish_cached_file(path: str | Path, data: bytes, retries: int = 20) -> Path:
+    """并发安全地把确定性内容写入共享缓存文件。
+
+    多个后端进程（GUI 任务、GA、MCP）共享同一个 ASCII 临时目录。若目标已存在且内容一致，
+    直接复用、不再覆盖——避免在别的进程正被 OpenVSP ReadFileAirfoil 读取时 os.replace
+    触发 WinError 5 / 读到半截文件导致原生崩溃。内容不一致时原子替换并短暂重试。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _same() -> bool:
+        try:
+            return path.is_file() and path.read_bytes() == data
+        except OSError:
+            return False
+
+    if _same():
+        return path
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:6]}")
     try:
-        tmp.write_text("\n".join(lines) + "\n", encoding="ascii", errors="replace")
-        os.replace(tmp, path)
+        tmp.write_bytes(data)
+        last_exc: OSError | None = None
+        for attempt in range(max(1, retries)):
+            try:
+                os.replace(tmp, path)
+                return path
+            except OSError as exc:  # PermissionError: 目标正被其他进程打开
+                last_exc = exc
+                if _same():
+                    return path
+                time.sleep(0.05 * (attempt + 1))
+        if _same():
+            return path
+        raise last_exc if last_exc else OSError(f"无法写入缓存文件: {path}")
     finally:
         if tmp.exists():
             try:
                 tmp.unlink()
             except OSError:
                 pass
-    return str(path)
 
 
 __all__ = ["load_library", "library_info", "find_airfoil", "shortlist",

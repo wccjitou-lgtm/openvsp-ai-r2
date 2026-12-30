@@ -8166,7 +8166,7 @@ diff --git a/src/gui_and_draw/AIDesignWindow.cpp b/src/gui_and_draw/AIDesignWind
 new file mode 100644
 --- /dev/null
 +++ b/src/gui_and_draw/AIDesignWindow.cpp
-@@ -0,0 +1,5091 @@
+@@ -0,0 +1,5107 @@
 +//
 +// OpenVSP R2 AI Design Window implementation.
 +// Released under the NASA Open Source Agreement (NOSA) version 1.3.
@@ -9980,8 +9980,8 @@ new file mode 100644
 +        "自动识别（整机 · 螺旋桨 · 翼型）",
 +        "设计需求（自然语言：支持整机飞行器、螺旋桨正向/反推、翼型 XFOIL 分析/修型/PARSEC 优化）:",
 +        "设计一架常规布局电动长航时无人机，最大起飞重量 25 kg，海拔 1000 m，"
-+        "巡航速度 25 m/s，失速速度不超过 12 m/s，有效载荷 5 kg；"
-+        "翼展不超过 4.5 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
++        "巡航速度 25 m/s，失速速度不超过 13.5 m/s，有效载荷 5 kg；"
++        "翼展不超过 4.8 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
 +        "和电动动力，翼型根据巡航工况从翼型库自动选择。请生成 OpenVSP 模型，"
 +        "完成 VSPAERO 气动计算、CLmax、巡航升阻比、静稳定裕度、功率需求与续航估算，"
 +        "并生成设计报告。"
@@ -9991,8 +9991,8 @@ new file mode 100644
 +        "整机飞行器（常规 · V尾 · 飞翼 · 鸭翼 · 串列翼）",
 +        "整机设计需求（重量、海拔、巡航/失速速度、五类布局、动力、静稳定裕度、翼型/尾翼等）:",
 +        "设计一架常规布局电动长航时无人机，最大起飞重量 25 kg，海拔 1000 m，"
-+        "巡航速度 25 m/s，失速速度不超过 12 m/s，有效载荷 5 kg；"
-+        "翼展不超过 4.5 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
++        "巡航速度 25 m/s，失速速度不超过 13.5 m/s，有效载荷 5 kg；"
++        "翼展不超过 4.8 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
 +        "和电动动力，翼型根据巡航工况从翼型库自动选择。请生成 OpenVSP 模型，"
 +        "完成 VSPAERO 气动计算、CLmax、巡航升阻比、静稳定裕度、功率需求与续航估算，"
 +        "并生成设计报告。"
@@ -10016,6 +10016,15 @@ new file mode 100644
 +};
 +const int kDomainPresetCount = static_cast<int>( sizeof( kDomainPresets ) / sizeof( kDomainPresets[0] ) );
 +
++const char* const kLegacyExamplePrompts[] = {
++    "设计一架常规布局电动长航时无人机，最大起飞重量 25 kg，海拔 1000 m，"
++    "巡航速度 25 m/s，失速速度不超过 12 m/s，有效载荷 5 kg；"
++    "翼展不超过 4.5 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
++    "和电动动力，翼型根据巡航工况从翼型库自动选择。请生成 OpenVSP 模型，"
++    "完成 VSPAERO 气动计算、CLmax、巡航升阻比、静稳定裕度、功率需求与续航估算，"
++    "并生成设计报告。",
++};
++
 +bool IsBuiltInExamplePrompt( const std::string& text )
 +{
 +    const std::string t = Trim( text );
@@ -10026,6 +10035,13 @@ new file mode 100644
 +    for ( int i = 0; i < kDomainPresetCount; ++i )
 +    {
 +        if ( t == Trim( kDomainPresets[i].example_prompt ) )
++        {
++            return true;
++        }
++    }
++    for ( const char* legacy : kLegacyExamplePrompts )
++    {
++        if ( t == Trim( legacy ) )
 +        {
 +            return true;
 +        }
@@ -13262,7 +13278,7 @@ diff --git a/src/gui_and_draw/AIForwardPanels.h b/src/gui_and_draw/AIForwardPane
 new file mode 100644
 --- /dev/null
 +++ b/src/gui_and_draw/AIForwardPanels.h
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,556 @@
 +//
 +// OpenVSP R2 Embedded Forward Design Panels (Native FLTK)
 +// Released under the NASA Open Source Agreement (NOSA) version 1.3.
@@ -13357,8 +13373,10 @@ new file mode 100644
 +private:
 +    void BuildUI();
 +    void UpdateControlStates();
++    void OnConfigChanged();
 +
 +    static void ChangedCB( Fl_Widget*, void* data );
++    static void ConfigChangedCB( Fl_Widget*, void* data );
 +    static void PresetConvCB( Fl_Widget*, void* data );
 +    static void PresetVTailCB( Fl_Widget*, void* data );
 +    static void PresetFWCB( Fl_Widget*, void* data );
@@ -13370,6 +13388,7 @@ new file mode 100644
 +
 +    AIForwardCallbacks m_Cbs;
 +    Fl_Tabs* m_SubTabs = nullptr;
++    int m_LastConfigIdx = 0;
 +
 +    // 基本参数与部件
 +    Fl_Choice* m_ConfigChoice = nullptr;
@@ -13820,7 +13839,7 @@ diff --git a/src/gui_and_draw/AIForwardPanels.cpp b/src/gui_and_draw/AIForwardPa
 new file mode 100644
 --- /dev/null
 +++ b/src/gui_and_draw/AIForwardPanels.cpp
-@@ -0,0 +1,7945 @@
+@@ -0,0 +1,8055 @@
 +//
 +// OpenVSP R2 Embedded Forward Design Panels (Native FLTK)
 +// Released under the NASA Open Source Agreement (NOSA) version 1.3.
@@ -14956,16 +14975,27 @@ new file mode 100644
 +        const bool has_bwb_pod = ( is_fw && !fuselage_enabled );
 +
 +        const double L = is_fw
-+            ? ( fuselage_enabled ? std::max( fuse_len_m, cr * 1.35 ) : cr * 1.24 )
++            ? ( fuselage_enabled ? std::max( fuse_len_m, cr * 1.04 ) : cr * 1.14 )
 +            : std::max( fuse_len_m, cr * 1.55 );
 +        const double D = is_fw && !fuselage_enabled
-+            ? std::max( 0.14 * cr, 0.07 * b )
++            ? std::max( 0.14 * cr, 0.055 * b )
 +            : std::max( 0.07, fuse_dia_m );
 +        const double R = 0.5 * D;
 +
 +        // 机翼前缘纵向基准站位 x (0=机头顶点, +x 向后至机尾 L)
 +        double x_wing_le = 0.26 * L;
-+        if ( is_fw ) x_wing_le = fuselage_enabled ? 0.16 * L : 0.08 * L;
++        if ( is_fw )
++        {
++            if ( fuselage_enabled )
++            {
++                const double excess = std::max( 0.0, L - cr );
++                x_wing_le = 0.62 * excess;
++            }
++            else
++            {
++                x_wing_le = 0.10 * cr;
++            }
++        }
 +        else if ( is_canard ) x_wing_le = 0.49 * L;
 +        else if ( is_tandem ) x_wing_le = 0.17 * L;
 +
@@ -15158,16 +15188,18 @@ new file mode 100644
 +                        std::vector<Gdiplus::PointF> poly;
 +                        if ( is_fw && sp == b )
 +                        {
-+                            // 飞翼中央翼身融合前缘边条圆滑过渡
++                            // 飞翼中央翼身融合前缘边条圆滑过渡（带独立机身时贴合机头/机尾边界不穿出）
 +                            const double xle_kink = wing_le_at( xle0, sp, rc, tc, sw_d, 0.22 );
++                            const double le_ext = has_body ? std::min( 0.06 * rc, 0.70 * std::max( 0.0, xle0 ) ) : 0.10 * rc;
++                            const double te_ext = has_body ? std::min( 0.03 * rc, 0.50 * std::max( 0.0, L - xle0 - rc ) ) : 0.04 * rc;
 +                            poly = {
-+                                { tx( 0.0 ), ty( xle0 - 0.10 * rc ) },
++                                { tx( 0.0 ), ty( xle0 - le_ext ) },
 +                                { tx( sgn * 0.11 * hsp ), ty( xle0 + 0.02 * rc ) },
 +                                { tx( sgn * 0.22 * hsp ), ty( xle_kink ) },
 +                                { tx( sgn * hsp ), ty( xle_tip ) },
 +                                { tx( sgn * hsp ), ty( xle_tip + tc ) },
 +                                { tx( sgn * 0.22 * hsp ), ty( xle_kink + ( rc + ( tc - rc ) * 0.22 ) ) },
-+                                { tx( 0.0 ), ty( xle0 + 1.04 * rc ) }
++                                { tx( 0.0 ), ty( xle0 + rc + te_ext ) }
 +                            };
 +                        }
 +                        else
@@ -15315,8 +15347,8 @@ new file mode 100644
 +                    }
 +
 +                    const double pod_x0 = has_bwb_pod ? ( x_wing_le - 0.10 * cr ) : 0.0;
-+                    const double pod_L  = has_bwb_pod ? ( 1.16 * cr ) : L;
-+                    const double pod_R  = has_bwb_pod ? ( 0.065 * b ) : R;
++                    const double pod_L  = has_bwb_pod ? ( 1.14 * cr ) : L;
++                    const double pod_R  = has_bwb_pod ? std::min( 0.055 * b, 0.22 * cr ) : R;
 +
 +                    std::vector<Gdiplus::PointF> body_pts;
 +                    const int NS = 26;
@@ -17189,7 +17221,7 @@ new file mode 100644
 +        m_ConfigChoice->textsize( 12 );
 +        for ( int i = 0; i < 5; ++i ) m_ConfigChoice->add( kAircraftConfigLabels[i] );
 +        m_ConfigChoice->value( 0 );
-+        m_ConfigChoice->callback( ChangedCB, this );
++        m_ConfigChoice->callback( ConfigChangedCB, this );
 +
 +        MakeLabel( c2L, ry, c2W, 24, "动力类型:" );
 +        m_EngineChoice = new Fl_Choice( c2I, ry, c2IW, 24 );
@@ -17327,7 +17359,7 @@ new file mode 100644
 +        m_IncidenceSlider= MakeSlider( s1, ry, lw, sw, 22, "主翼安装角(°):", -4.0,  6.0, 0.5,  0.0,  ChangedCB, this );
 +        m_TailDihSlider  = MakeSlider( s2, ry, lw, sw, 22, "V尾上反角(°):", -60.0, 60.0, 1.0, 40.0,  ChangedCB, this );
 +        ry += 34;
-+        m_FuseLenSlider  = MakeSlider( s1, ry, lw, sw, 22, "机身长度 (m):",   0.6, 12.0, 0.1,  2.8,  ChangedCB, this );
++        m_FuseLenSlider  = MakeSlider( s1, ry, lw, sw, 22, "机身长度 (m):",   0.4, 12.0, 0.05, 2.8,  ChangedCB, this );
 +        m_FuseDiaSlider  = MakeSlider( s2, ry, lw, sw, 22, "机身直径 (m):",  0.08,  1.5, 0.02, 0.30, ChangedCB, this );
 +        ry += 34;
 +        m_WingletScaleSlider = MakeSlider( s1, ry, lw, sw, 22, "翼梢小翼比例:", 0.4, 2.0, 0.05, 1.0, ChangedCB, this );
@@ -17419,6 +17451,7 @@ new file mode 100644
 +        if ( config_id == kAircraftConfigs[i] ) { idx = i; break; }
 +    }
 +    m_ConfigChoice->value( idx );
++    m_LastConfigIdx = idx;
 +    m_EngineChoice->value( 0 );
 +    if ( config_id == "flying_wing" )
 +    {
@@ -17426,13 +17459,13 @@ new file mode 100644
 +        m_TwinVTailCheck->value( 0 );
 +        m_WingletCheck->value( 1 );
 +        m_FWVTailCheck->value( 0 );
-+        m_SpanInput->value( "3.2" );
-+        m_ChordInput->value( "0.58" );
++        m_SpanInput->value( "3.4" );
++        m_ChordInput->value( "0.60" );
 +        m_MtowInput->value( "18.0" );
 +        m_PayloadInput->value( "4.0" );
-+        m_SpeedInput->value( "26.0" );
++        m_SpeedInput->value( "28.0" );
 +        m_AltInput->value( "1000" );
-+        m_StallInput->value( "13.0" );
++        m_StallInput->value( "14.0" );
 +        m_AirfoilChoice->value( 5 ); // MH45
 +        m_SmInput->value( "10.0" );
 +        m_CgInput->value( "22.0" );
@@ -17443,8 +17476,8 @@ new file mode 100644
 +        m_SweepSlider->value( 24.0 );
 +        m_DihedralSlider->value( 2.0 );
 +        m_TwistSlider->value( -4.0 );
-+        m_FuseLenSlider->value( 1.8 );
-+        m_FuseDiaSlider->value( 0.36 );
++        m_FuseLenSlider->value( 0.95 );
++        m_FuseDiaSlider->value( 0.24 );
 +    }
 +    else if ( config_id == "vtail" )
 +    {
@@ -17452,13 +17485,13 @@ new file mode 100644
 +        m_TwinVTailCheck->value( 0 );
 +        m_WingletCheck->value( 0 );
 +        m_FWVTailCheck->value( 0 );
-+        m_SpanInput->value( "4.2" );
-+        m_ChordInput->value( "0.48" );
-+        m_MtowInput->value( "28.0" );
++        m_SpanInput->value( "4.6" );
++        m_ChordInput->value( "0.52" );
++        m_MtowInput->value( "25.0" );
 +        m_PayloadInput->value( "6.0" );
 +        m_SpeedInput->value( "28.0" );
 +        m_AltInput->value( "1500" );
-+        m_StallInput->value( "13.0" );
++        m_StallInput->value( "13.8" );
 +        m_AirfoilChoice->value( 1 ); // NACA2412
 +        m_SmInput->value( "11.0" );
 +        m_CgInput->value( "25.0" );
@@ -17485,7 +17518,7 @@ new file mode 100644
 +        m_PayloadInput->value( "5.0" );
 +        m_SpeedInput->value( "28.0" );
 +        m_AltInput->value( "1000" );
-+        m_StallInput->value( "13.0" );
++        m_StallInput->value( "13.5" );
 +        m_AirfoilChoice->value( 2 ); // NACA4412
 +        m_SmInput->value( "10.0" );
 +        m_CgInput->value( "24.0" );
@@ -17513,7 +17546,7 @@ new file mode 100644
 +        m_PayloadInput->value( "6.0" );
 +        m_SpeedInput->value( "26.0" );
 +        m_AltInput->value( "1000" );
-+        m_StallInput->value( "12.0" );
++        m_StallInput->value( "13.0" );
 +        m_AirfoilChoice->value( 2 ); // NACA4412
 +        m_SmInput->value( "10.0" );
 +        m_CgInput->value( "26.0" );
@@ -17541,7 +17574,7 @@ new file mode 100644
 +        m_PayloadInput->value( "5.0" );
 +        m_SpeedInput->value( "25.0" );
 +        m_AltInput->value( "1000" );
-+        m_StallInput->value( "12.0" );
++        m_StallInput->value( "13.0" );
 +        m_AirfoilChoice->value( 0 ); // auto
 +        m_SmInput->value( "10.0" );
 +        m_CgInput->value( "25.0" );
@@ -17564,6 +17597,28 @@ new file mode 100644
 +
 +void AircraftForwardPanel::ResetShapeSliders()
 +{
++    const std::string cfg = kAircraftConfigs[std::max( 0, std::min( 4, m_ConfigChoice ? m_ConfigChoice->value() : 0 ) )];
++    if ( cfg == "flying_wing" )
++    {
++        const double c = std::max( 0.05, ReadDouble( m_ChordInput, 0.58 ) );
++        const double cr = 2.0 * c / ( 1.0 + 0.52 );
++        const double fw_len = std::round( ClampD( cr * 1.22, 0.45, 2.2 ) * 20.0 ) / 20.0;
++        m_TaperSlider->value( 0.52 );
++        m_SweepSlider->value( 24.0 );
++        m_DihedralSlider->value( 2.0 );
++        m_TwistSlider->value( -4.0 );
++        m_IncidenceSlider->value( 0.0 );
++        m_TailDihSlider->value( 40.0 );
++        m_FuseLenSlider->value( fw_len );
++        m_FuseDiaSlider->value( 0.24 );
++        m_WingletScaleSlider->value( 1.0 );
++        m_CanardScaleSlider->value( 1.0 );
++        m_CanardIncSlider->value( 3.5 );
++        m_TandemScaleSlider->value( 1.0 );
++        m_TandemDecSlider->value( 1.5 );
++        RefreshLiveCheck();
++        return;
++    }
 +    m_TaperSlider->value( 0.60 );
 +    m_SweepSlider->value( 3.0 );
 +    m_DihedralSlider->value( 3.0 );
@@ -17577,6 +17632,62 @@ new file mode 100644
 +    m_CanardIncSlider->value( 3.5 );
 +    m_TandemScaleSlider->value( 1.0 );
 +    m_TandemDecSlider->value( 1.5 );
++    RefreshLiveCheck();
++}
++
++void AircraftForwardPanel::OnConfigChanged()
++{
++    const int idx = std::max( 0, std::min( 4, m_ConfigChoice ? m_ConfigChoice->value() : 0 ) );
++    if ( idx == m_LastConfigIdx )
++    {
++        RefreshLiveCheck();
++        return;
++    }
++    const std::string prev_cfg = kAircraftConfigs[std::max( 0, std::min( 4, m_LastConfigIdx ) )];
++    const std::string next_cfg = kAircraftConfigs[idx];
++    m_LastConfigIdx = idx;
++
++    const double b = std::max( 0.3, ReadDouble( m_SpanInput, 4.0 ) );
++    const double c = std::max( 0.05, ReadDouble( m_ChordInput, 0.55 ) );
++    const double tr = m_TaperSlider ? ClampD( m_TaperSlider->value(), 0.22, 1.0 ) : 0.60;
++    const double cr = 2.0 * c / ( 1.0 + tr );
++
++    if ( next_cfg == "flying_wing" )
++    {
++        // 切换至飞翼布局：默认关闭长筒机身并同步紧凑中央体尺寸，避免沿用常规布局 2.8m 长机身
++        if ( m_FuseCheck ) m_FuseCheck->value( 0 );
++        if ( m_WingletCheck ) m_WingletCheck->value( 1 );
++        if ( m_FuseLenSlider )
++        {
++            const double fw_len = std::round( ClampD( cr * 1.22, 0.45, 2.2 ) * 20.0 ) / 20.0;
++            m_FuseLenSlider->value( fw_len );
++        }
++        if ( m_FuseDiaSlider && m_FuseDiaSlider->value() > 0.35 * cr + 0.12 )
++        {
++            const double fw_dia = std::round( ClampD( std::min( 0.26, 0.32 * cr ), 0.10, 0.45 ) * 50.0 ) / 50.0;
++            m_FuseDiaSlider->value( fw_dia );
++        }
++        if ( m_SweepSlider && m_SweepSlider->value() < 12.0 ) m_SweepSlider->value( 24.0 );
++        if ( m_TwistSlider && m_TwistSlider->value() > -2.5 ) m_TwistSlider->value( -4.0 );
++    }
++    else if ( prev_cfg == "flying_wing" )
++    {
++        // 从飞翼切回常规/V尾/鸭翼/串列翼：恢复常规机身开关、长度比例与后掠/扭转默认值
++        if ( m_FuseCheck ) m_FuseCheck->value( 1 );
++        if ( m_FuseLenSlider && m_FuseLenSlider->value() < std::max( 1.6 * cr, 0.42 * b ) )
++        {
++            const double std_len = std::round( ClampD( 0.68 * b, 1.4, 10.0 ) * 10.0 ) / 10.0;
++            m_FuseLenSlider->value( std_len );
++        }
++        if ( m_SweepSlider && m_SweepSlider->value() >= 20.0 )
++        {
++            m_SweepSlider->value( next_cfg == "canard" ? 8.0 : 4.0 );
++        }
++        if ( m_TwistSlider && m_TwistSlider->value() <= -3.5 )
++        {
++            m_TwistSlider->value( next_cfg == "tandem" ? 0.0 : -1.5 );
++        }
++    }
 +    RefreshLiveCheck();
 +}
 +
@@ -17799,6 +17910,7 @@ new file mode 100644
 +}
 +
 +void AircraftForwardPanel::ChangedCB( Fl_Widget*, void* d ) { static_cast<AircraftForwardPanel*>( d )->RefreshLiveCheck(); }
++void AircraftForwardPanel::ConfigChangedCB( Fl_Widget*, void* d ) { static_cast<AircraftForwardPanel*>( d )->OnConfigChanged(); }
 +void AircraftForwardPanel::PresetConvCB( Fl_Widget*, void* d ) { static_cast<AircraftForwardPanel*>( d )->ApplyPreset( "conventional" ); }
 +void AircraftForwardPanel::PresetVTailCB( Fl_Widget*, void* d ) { static_cast<AircraftForwardPanel*>( d )->ApplyPreset( "vtail" ); }
 +void AircraftForwardPanel::PresetFWCB( Fl_Widget*, void* d ) { static_cast<AircraftForwardPanel*>( d )->ApplyPreset( "flying_wing" ); }
@@ -19929,29 +20041,44 @@ new file mode 100644
 +        const double tr = ClampD( snap.taper, 0.22, 1.0 );
 +        const double cr_raw = 2.0 * c_mean_raw / ( 1.0 + tr );
 +        const double fuse_raw = is_fw
-+            ? ( snap.fuselage_enabled ? std::max( snap.fuse_len_m, cr_raw * 1.35 ) : cr_raw * 1.25 )
++            ? ( snap.fuselage_enabled ? std::max( snap.fuse_len_m, cr_raw * 1.04 ) : cr_raw * 1.10 )
 +            : std::max( snap.fuse_len_m, cr_raw * 1.55 );
 +        const double norm = std::max( { span_raw, fuse_raw * 1.15, 1.0 } );
 +
 +        const double hs = ClampD( 0.5 * span_raw / norm * 1.92, 0.44, 1.06 );
 +        const double cr = ClampD( cr_raw / norm * 1.92, 0.14, 0.58 );
 +        const double ct = cr * tr;
-+        const double L = ClampD( fuse_raw / norm * 1.92, 0.48, 1.50 );
++        const double L = ClampD( fuse_raw / norm * 1.92, is_fw ? cr * 1.04 : 0.48, 1.50 );
 +        const double R = is_fw && !snap.fuselage_enabled
-+            ? ClampD( 0.11 * hs, 0.045, 0.11 )
++            ? ClampD( 0.10 * hs, 0.042, 0.10 )
 +            : ClampD( 0.5 * std::max( 0.07, snap.fuse_dia_m ) / norm * 2.15, 0.055, 0.175 );
 +        const double sw_rad = snap.sweep_deg * kPi / 180.0;
 +        const double dih_rad = snap.dihedral_deg * kPi / 180.0;
 +
 +        // 机体坐标：+X 机头向前，+Y 左翼，+Z 向上；CG 约位于原点 (0,0,0)
-+        const double x_nose = is_fw && !snap.fuselage_enabled ? 0.46 * cr : 0.48 * L;
-+        const double x_tail = is_fw && !snap.fuselage_enabled ? -0.78 * cr : -0.52 * L;
-+        const double body_len = x_nose - x_tail;
-+
++        double x_nose = 0.48 * L;
++        double x_tail = -0.52 * L;
 +        double x_w = 0.14 * L;
-+        if ( is_fw ) x_w = snap.fuselage_enabled ? 0.24 * L : 0.34 * cr;
++        if ( is_fw )
++        {
++            if ( snap.fuselage_enabled )
++            {
++                const double excess = std::max( 0.0, L - cr );
++                const double nose_over = 0.62 * excess;
++                x_w = 0.36 * cr + 0.15 * excess;
++                x_nose = x_w + nose_over;
++                x_tail = x_nose - L;
++            }
++            else
++            {
++                x_w = 0.36 * cr;
++                x_nose = x_w + 0.06 * cr;
++                x_tail = x_w - 1.04 * cr;
++            }
++        }
 +        else if ( is_canard ) x_w = -0.06 * L;
 +        else if ( is_tandem ) x_w = 0.28 * L;
++        const double body_len = x_nose - x_tail;
 +
 +        auto wing_le_x = [&]( double xle0, double half_sp, double rc, double tc, double sw_r, double eta )
 +        {
@@ -20981,7 +21108,9 @@ new file mode 100644
 +    const double S = b * c;
 +    const double ar = std::max( 1.5, b / c );
 +    const double m = std::max( 0.5, m_Snap.mtow_kg );
-+    const double L = std::max( m_Snap.fuse_len_m, 3.0 * c );
++    const double L = ( m_Snap.config == "flying_wing" )
++        ? ( m_Snap.fuselage_enabled ? std::max( m_Snap.fuse_len_m, 1.15 * c ) : 1.15 * c )
++        : std::max( m_Snap.fuse_len_m, 3.0 * c );
 +    const double q = 0.5 * rho * v * v;
 +
 +    double ix = std::max( m * std::pow( 0.18 * b, 2 ), 1e-3 );

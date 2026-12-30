@@ -321,7 +321,18 @@ def _parse_rules(prompt: str, *, force_ga: bool) -> dict[str, Any]:
         opt_weights = {"w_ld": 8.0, "w_clmax": 2.0, "w_cm": 1.0}
 
     # 模式判定
-    is_opt = bool(force_ga or re.search(r"优化|遗传算法|(?<![a-z0-9])GA(?![a-z0-9])|PARSEC|寻优|反设计|提升升阻比", text, re.IGNORECASE))
+    is_design_goal = bool(
+        not af_name
+        and not naca_code
+        and opt_weights
+        and re.search(r"设计|研制|生成|构造|定制", text)
+        and not re.search(r"筛选|推荐|查找|选型|挑一个|选一款", text)
+    )
+    is_opt = bool(
+        force_ga
+        or is_design_goal
+        or re.search(r"优化|遗传算法|(?<![a-z0-9])GA(?![a-z0-9])|PARSEC|寻优|反设计|提升升阻比", text, re.IGNORECASE)
+    )
     is_search = bool(re.search(r"筛选|推荐|查找|选型|挑一个|选一款", text) and not af_name)
     is_mod = bool(mod_params or ((target_thickness is not None or target_camber is not None) and not is_search))
     if is_opt:

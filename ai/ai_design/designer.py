@@ -652,6 +652,22 @@ def size_aircraft(spec: DesignSpec, optimization: dict[str, Any] | None = None) 
         ar = ar_default
     span = math.sqrt(max(ar, 1.0) * area)
     span_clamped = False
+    # 用户显式“翼展 = X m / 翼展增加到 X m”（eq）或“翼展不小于 X m”（ge）时，翼展本身是硬目标：
+    # 以目标翼展重算展弦比（或在仅显式给出展弦比时反推面积），而不是只在超限时截断。
+    span_op = str(getattr(spec, "span_operator", "le") or "le").lower()
+    target_span = float(spec.max_span_m) if spec.max_span_m else None
+    if (target_span and span_op in ("eq", "ge")
+            and not optimization.get("aspect_ratio") and not optimization.get("wing_area_m2")):
+        need_fix = ((span_op == "eq" and abs(span - target_span) > 0.005 * target_span)
+                    or (span_op == "ge" and span < target_span))
+        if need_fix:
+            def _user_explicit(key: str) -> bool:
+                src = str(sources.get(key, "") or "")
+                return src.startswith("匹配") or src.startswith("modification_op") or src == "forward_exact"
+            span = target_span
+            if _user_explicit("aspect_ratio") and not _user_explicit("wing_area_m2"):
+                area = _clamp(span ** 2 / max(float(ar), 1.0), 0.25, 200.0)
+            span_clamped = True
     if spec.max_span_m and span > float(spec.max_span_m):
         span = float(spec.max_span_m)
         span_clamped = True
@@ -1512,6 +1528,29 @@ class Designer:
             "case_applied": self.case_applied,
         }
 
+    @staticmethod
+    def _drop_inherited_assumptions(spec: DesignSpec, inherited: dict[str, Any]) -> None:
+        """继承父设计后，移除已被父设计填补的“缺少输入/默认估算”假设，并同步方案名称。"""
+        stale_by_key = {
+            "mtow_kg": ("缺少必要输入: mtow", "未识别起飞重量"),
+            "altitude_m": ("缺少必要输入: altitude", "未识别飞行高度"),
+            "engine": ("未明确动力形式",),
+            "stall_speed_max_ms": ("缺少必要输入: stall_speed_max",),
+            "payload_kg": ("缺少必要输入: payload_mass", "缺少必要输入: payload"),
+            "airfoil_root": ("未指定翼型",),
+            "speed_cruise_ms": ("缺少必要输入: cruise_speed", "缺少必要输入: speed"),
+        }
+        prefixes = tuple(p for key in inherited for p in stale_by_key.get(key, ()))
+        if prefixes:
+            spec.assumptions = [a for a in spec.assumptions if not str(a).startswith(prefixes)]
+        if "mtow_kg" in inherited or "engine" in inherited or "configuration" in inherited:
+            if spec.configuration == "vtail" and spec.mtow_kg >= 100:
+                spec.name = f"{spec.mtow_kg:.0f} kg 级 V 尾无人机"
+            elif spec.engine == "electric":
+                spec.name = f"{spec.mtow_kg:.0f} kg 级电动无人机"
+            else:
+                spec.name = f"{spec.mtow_kg:.0f} kg 级无人机"
+
     def load_parent_design(
         self,
         spec: DesignSpec,
@@ -1588,6 +1627,7 @@ class Designer:
                 if "airfoil_root" in inherited and not getattr(spec, "airfoil_locked", False):
                     spec.airfoil_locked = True
                 if inherited:
+                    self._drop_inherited_assumptions(spec, inherited)
                     self.logger.status(
                         f"已从上一轮设计结果继承 {len(inherited)} 项参数 "
                         f"({Path(p_result).name})"
@@ -1908,12 +1948,36 @@ class Designer:
         x_np = self._x_np_m()
         sm_raw = stab.get("sm")
         summary_initial = summarize_polar(polar_zero)
+        # .stab 导数一致性校验：VSPAERO -stab 的微扰动差分偶尔数值发散（如 CLα 远小于极曲线斜率、
+        # 对称机 CL_β≠0），此时 X_np/SM 会得到 -1000% 量级的非物理结果，改用极曲线斜率法。
+        stab_trusted = bool(stab)
+        stab_rejected = False
+        if x_np is not None:
+            try:
+                cla_stab = float(((stab.get("derivatives") or {}).get("CL") or {}).get("alpha"))
+            except (TypeError, ValueError):
+                cla_stab = float("nan")
+            try:
+                cla_polar = float(summary_initial.get("cl_alpha_per_rad"))
+            except (TypeError, ValueError):
+                cla_polar = float("nan")
+            if (math.isfinite(cla_stab) and math.isfinite(cla_polar) and cla_polar > 0.5
+                    and not (0.6 <= cla_stab / cla_polar <= 1.6)):
+                self.logger.warn(
+                    f"VSPAERO .stab 导数与极曲线不一致（CLα_stab={cla_stab:.2f}/rad vs "
+                    f"CLα_polar={cla_polar:.2f}/rad），判定 .stab 结果数值发散，"
+                    f"静稳定裕度改用极曲线 CM-CL 斜率法")
+                x_np = None
+                sm_raw = None
+                stab_trusted = False
+                stab_rejected = True
         if x_np is None:
             sm_polar = summary_initial.get("sm_polar")
             if sm_polar is not None and not math.isnan(float(sm_polar)):
                 x_np = xcg_initial + float(sm_polar) * cref
                 if sm_raw is None:
                     sm_raw = float(sm_polar)
+                stab_trusted = False
         if x_np is not None:
             cg_locked = "cg_percent_mac" in (spec.sources or {})
             if cg_locked:
@@ -1978,7 +2042,12 @@ class Designer:
 
         # 稳定性导数（同步刚体平移至设计重心 xcg_final，消除 SM 与 CMα 口径割裂）
         derivatives = derive_stability_derivatives(stab) if stab else {}
-        if derivatives and abs(xcg_final - xcg_initial) > 1e-6:
+        if stab_rejected and derivatives:
+            # .stab 已判定为发散：不再把其导数作为设计判据，仅保留原始值供排查
+            derivatives = {"stab_rejected": True,
+                           "raw_cl_alpha_per_rad": derivatives.get("cl_alpha_per_rad"),
+                           "raw_cm_alpha_per_rad": derivatives.get("cm_alpha_per_rad")}
+        if derivatives and not derivatives.get("stab_rejected") and abs(xcg_final - xcg_initial) > 1e-6:
             derivatives = VSPBridge.shift_stability_derivatives(
                 derivatives,
                 xcg_initial,
@@ -2123,8 +2192,9 @@ class Designer:
                 "stable": summary.get("stable"),
                 "derivatives": {key: (round(value, 6) if isinstance(value, float) else value)
                                 for key, value in derivatives.items()},
-                "sm_method": "VSPAERO .stab（SM/X_np，导数已同步平移至设计重心）" if sm_raw is not None
+                "sm_method": "VSPAERO .stab（SM/X_np，导数已同步平移至设计重心）" if stab_trusted
                              else "polar CM-CL 斜率降级估计",
+                "stab_trusted": stab_trusted,
             },
             "cruise": cruise,
             "trim": trim,
@@ -2785,8 +2855,26 @@ class Designer:
         spec = DesignSpec()
         sources: dict[str, str] = {"forward_exact": "forward_ui"}
 
-        cfg = str(p.get("configuration") or "conventional").strip().lower()
-        if cfg not in ("conventional", "vtail", "flying_wing", "canard", "tandem"):
+        raw_cfg = str(p.get("configuration") or "conventional").strip().lower()
+        cfg_aliases = {
+            "conventional": "conventional",
+            "normal": "conventional",
+            "standard": "conventional",
+            "vtail": "vtail",
+            "v_tail": "vtail",
+            "v-tail": "vtail",
+            "flying_wing": "flying_wing",
+            "flying-wing": "flying_wing",
+            "flyingwing": "flying_wing",
+            "tailless": "flying_wing",
+            "canard": "canard",
+            "tandem": "tandem",
+            "tandem_wing": "tandem",
+            "tandem-wing": "tandem",
+        }
+        cfg = cfg_aliases.get(raw_cfg)
+        if cfg is None:
+            self.logger.warn(f"未识别构型 {raw_cfg!r}，已回退为常规尾翼布局 (conventional)")
             cfg = "conventional"
         spec.configuration = cfg
         sources["configuration"] = "forward_ui"

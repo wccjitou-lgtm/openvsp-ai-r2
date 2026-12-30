@@ -3617,13 +3617,13 @@ void AircraftForwardPanel::ApplyPreset( const std::string& config_id )
         m_TwinVTailCheck->value( 0 );
         m_WingletCheck->value( 1 );
         m_FWVTailCheck->value( 0 );
-        m_SpanInput->value( "3.2" );
-        m_ChordInput->value( "0.58" );
+        m_SpanInput->value( "3.4" );
+        m_ChordInput->value( "0.60" );
         m_MtowInput->value( "18.0" );
         m_PayloadInput->value( "4.0" );
-        m_SpeedInput->value( "26.0" );
+        m_SpeedInput->value( "28.0" );
         m_AltInput->value( "1000" );
-        m_StallInput->value( "13.0" );
+        m_StallInput->value( "14.0" );
         m_AirfoilChoice->value( 5 ); // MH45
         m_SmInput->value( "10.0" );
         m_CgInput->value( "22.0" );
@@ -3643,13 +3643,13 @@ void AircraftForwardPanel::ApplyPreset( const std::string& config_id )
         m_TwinVTailCheck->value( 0 );
         m_WingletCheck->value( 0 );
         m_FWVTailCheck->value( 0 );
-        m_SpanInput->value( "4.2" );
-        m_ChordInput->value( "0.48" );
-        m_MtowInput->value( "28.0" );
+        m_SpanInput->value( "4.6" );
+        m_ChordInput->value( "0.52" );
+        m_MtowInput->value( "25.0" );
         m_PayloadInput->value( "6.0" );
         m_SpeedInput->value( "28.0" );
         m_AltInput->value( "1500" );
-        m_StallInput->value( "13.0" );
+        m_StallInput->value( "13.8" );
         m_AirfoilChoice->value( 1 ); // NACA2412
         m_SmInput->value( "11.0" );
         m_CgInput->value( "25.0" );
@@ -3676,7 +3676,7 @@ void AircraftForwardPanel::ApplyPreset( const std::string& config_id )
         m_PayloadInput->value( "5.0" );
         m_SpeedInput->value( "28.0" );
         m_AltInput->value( "1000" );
-        m_StallInput->value( "13.0" );
+        m_StallInput->value( "13.5" );
         m_AirfoilChoice->value( 2 ); // NACA4412
         m_SmInput->value( "10.0" );
         m_CgInput->value( "24.0" );
@@ -3704,7 +3704,7 @@ void AircraftForwardPanel::ApplyPreset( const std::string& config_id )
         m_PayloadInput->value( "6.0" );
         m_SpeedInput->value( "26.0" );
         m_AltInput->value( "1000" );
-        m_StallInput->value( "12.0" );
+        m_StallInput->value( "13.0" );
         m_AirfoilChoice->value( 2 ); // NACA4412
         m_SmInput->value( "10.0" );
         m_CgInput->value( "26.0" );
@@ -3732,7 +3732,7 @@ void AircraftForwardPanel::ApplyPreset( const std::string& config_id )
         m_PayloadInput->value( "5.0" );
         m_SpeedInput->value( "25.0" );
         m_AltInput->value( "1000" );
-        m_StallInput->value( "12.0" );
+        m_StallInput->value( "13.0" );
         m_AirfoilChoice->value( 0 ); // auto
         m_SmInput->value( "10.0" );
         m_CgInput->value( "25.0" );

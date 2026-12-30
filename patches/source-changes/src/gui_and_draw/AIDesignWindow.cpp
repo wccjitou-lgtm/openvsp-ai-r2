@@ -1811,8 +1811,8 @@ const DomainPreset kDomainPresets[] = {
         "自动识别（整机 · 螺旋桨 · 翼型）",
         "设计需求（自然语言：支持整机飞行器、螺旋桨正向/反推、翼型 XFOIL 分析/修型/PARSEC 优化）:",
         "设计一架常规布局电动长航时无人机，最大起飞重量 25 kg，海拔 1000 m，"
-        "巡航速度 25 m/s，失速速度不超过 12 m/s，有效载荷 5 kg；"
-        "翼展不超过 4.5 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
+        "巡航速度 25 m/s，失速速度不超过 13.5 m/s，有效载荷 5 kg；"
+        "翼展不超过 4.8 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
         "和电动动力，翼型根据巡航工况从翼型库自动选择。请生成 OpenVSP 模型，"
         "完成 VSPAERO 气动计算、CLmax、巡航升阻比、静稳定裕度、功率需求与续航估算，"
         "并生成设计报告。"
@@ -1822,8 +1822,8 @@ const DomainPreset kDomainPresets[] = {
         "整机飞行器（常规 · V尾 · 飞翼 · 鸭翼 · 串列翼）",
         "整机设计需求（重量、海拔、巡航/失速速度、五类布局、动力、静稳定裕度、翼型/尾翼等）:",
         "设计一架常规布局电动长航时无人机，最大起飞重量 25 kg，海拔 1000 m，"
-        "巡航速度 25 m/s，失速速度不超过 12 m/s，有效载荷 5 kg；"
-        "翼展不超过 4.5 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
+        "巡航速度 25 m/s，失速速度不超过 13.5 m/s，有效载荷 5 kg；"
+        "翼展不超过 4.8 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
         "和电动动力，翼型根据巡航工况从翼型库自动选择。请生成 OpenVSP 模型，"
         "完成 VSPAERO 气动计算、CLmax、巡航升阻比、静稳定裕度、功率需求与续航估算，"
         "并生成设计报告。"
@@ -1847,6 +1847,15 @@ const DomainPreset kDomainPresets[] = {
 };
 const int kDomainPresetCount = static_cast<int>( sizeof( kDomainPresets ) / sizeof( kDomainPresets[0] ) );
 
+const char* const kLegacyExamplePrompts[] = {
+    "设计一架常规布局电动长航时无人机，最大起飞重量 25 kg，海拔 1000 m，"
+    "巡航速度 25 m/s，失速速度不超过 12 m/s，有效载荷 5 kg；"
+    "翼展不超过 4.5 m，展弦比不小于 9；采用常规尾翼（水平尾翼 + 垂直尾翼）"
+    "和电动动力，翼型根据巡航工况从翼型库自动选择。请生成 OpenVSP 模型，"
+    "完成 VSPAERO 气动计算、CLmax、巡航升阻比、静稳定裕度、功率需求与续航估算，"
+    "并生成设计报告。",
+};
+
 bool IsBuiltInExamplePrompt( const std::string& text )
 {
     const std::string t = Trim( text );
@@ -1857,6 +1866,13 @@ bool IsBuiltInExamplePrompt( const std::string& text )
     for ( int i = 0; i < kDomainPresetCount; ++i )
     {
         if ( t == Trim( kDomainPresets[i].example_prompt ) )
+        {
+            return true;
+        }
+    }
+    for ( const char* legacy : kLegacyExamplePrompts )
+    {
+        if ( t == Trim( legacy ) )
         {
             return true;
         }

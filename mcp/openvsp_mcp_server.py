@@ -424,14 +424,20 @@ class Config:
 
     # -- OpenVSP python API search path (order matters!) ---------------------
     def python_api_paths(self):
+        # 注意：绝不能包含 python/openvsp/openvsp，否则 openvsp/utilities.py 会触发循环导入
         derived = [
-            os.path.join(self.root, "python", "openvsp"),
             os.path.join(self.root, "python", "utilities"),
             os.path.join(self.root, "python", "degen_geom"),
             os.path.join(self.root, "python", "openvsp_config"),
-            os.path.join(self.root, "python", "openvsp", "openvsp"),
+            os.path.join(self.root, "python", "openvsp"),
         ]
-        extra = [p for p in self.pythonpath if p and p not in derived]
+        inner_pkg = os.path.normcase(os.path.normpath(
+            os.path.join(self.root, "python", "openvsp", "openvsp")))
+        extra = [
+            p for p in self.pythonpath
+            if p and p not in derived
+            and os.path.normcase(os.path.normpath(p)) != inner_pkg
+        ]
         return derived + extra
 
     def ensure_workdir(self) -> Path:
@@ -445,14 +451,19 @@ def resolve_config() -> Config:
     here = Path(__file__).resolve().parent
     portable_root = here.parent
 
-    root = (env.get("OPENVSP_ROOT") or "").strip()
+    root = (env.get("OPENVSP_V31_ROOT") or env.get("OPENVSP_ROOT") or "").strip()
     if not root:
+        local_app = (env.get("LOCALAPPDATA") or "").strip()
+        v31_default = str(Path(local_app) / "Programs" / "OpenVSP AI V3.1") if local_app else ""
         for candidate in (
             str(portable_root),
+            v31_default,
             DEFAULT_OPENVSP_ROOT,
             r"C:\OpenVSP-3.51.3-win64",
             r"C:\Program Files\OpenVSP",
         ):
+            if not candidate:
+                continue
             cand_p = Path(candidate)
             if cand_p.is_dir() and (cand_p / "vspaero.exe").is_file():
                 root = str(cand_p.resolve())
@@ -465,7 +476,19 @@ def resolve_config() -> Config:
     if not root:
         root = DEFAULT_OPENVSP_ROOT
 
-    workdir = (env.get("OPENVSP_MCP_WORKDIR") or "").strip() or str(here / "workspace")
+    workdir = (env.get("OPENVSP_MCP_WORKDIR") or "").strip()
+    if not workdir:
+        default_ws = here / "workspace"
+        try:
+            default_ws.mkdir(parents=True, exist_ok=True)
+            probe_file = default_ws / f".write_probe_{os.getpid()}"
+            probe_file.write_bytes(b"ok")
+            probe_file.unlink(missing_ok=True)
+            workdir = str(default_ws)
+        except OSError:
+            # 当安装在 C:\Program Files 等只读目录时，自动降级到用户本地可写目录
+            local_base = Path(env.get("LOCALAPPDATA") or tempfile.gettempdir())
+            workdir = str(local_base / "OpenVSP-R2" / "mcp_workspace")
     python = (env.get("OPENVSP_PYTHON") or "").strip() or sys.executable
 
     pp_raw = env.get("OPENVSP_PYTHONPATH") or ""
@@ -1558,14 +1581,26 @@ class Engine:
                 "指向 OpenVSP 3.x 安装根目录。" % cfg.root)
             self._vsp_error = error
             raise error
-        for path in cfg.python_api_paths():
-            if path and path not in sys.path:
-                sys.path.append(path)
+        inner_pkg = os.path.normcase(os.path.normpath(
+            os.path.join(cfg.root, "python", "openvsp", "openvsp")))
+        sys.path[:] = [
+            p for p in sys.path
+            if os.path.normcase(os.path.normpath(p or ".")) != inner_pkg
+        ]
+        for path in reversed(cfg.python_api_paths()):
+            if path and os.path.isdir(path):
+                norm = os.path.normcase(os.path.normpath(path))
+                sys.path[:] = [
+                    p for p in sys.path
+                    if os.path.normcase(os.path.normpath(p or ".")) != norm
+                ]
+                sys.path.insert(0, path)
         try:
             if hasattr(os, "add_dll_directory"):
                 os.add_dll_directory(cfg.root)
         except OSError as exc:
             _log(_WARN, "add_dll_directory(%s) 失败: %s", cfg.root, exc)
+        os.environ["PATH"] = str(cfg.root) + os.pathsep + os.environ.get("PATH", "")
         try:
             import openvsp as vsp  # noqa: F401 - imported lazily
         except Exception as exc:  # noqa: BLE001
@@ -1616,8 +1651,28 @@ class Engine:
                             or dst_exe.stat().st_size != src_exe.stat().st_size
                             or int(dst_exe.stat().st_mtime) != int(src_exe.stat().st_mtime)):
                         shutil.copy2(src_exe, dst_exe)
+                # 同步 MSVC / OpenMP 运行库 DLL，确保未装 VC++ 运行库的纯净中文路径 Windows 也能启动 vspaero.exe
+                for dll_dir in (Path(self.cfg.root), cand):
+                    if not dll_dir.is_dir():
+                        continue
+                    for src_dll in dll_dir.glob("*.dll"):
+                        dst_dll = target / src_dll.name
+                        if not dst_dll.is_file():
+                            try:
+                                shutil.copy2(src_dll, dst_dll)
+                            except OSError:
+                                pass
             try:
-                vsp.SetVSPAEROPath(str(target))
+                # SetVSPAEROPath 内部会调用 CheckForVSPAERO；多进程并发调用会触发原生共享冲突崩溃，
+                # 复用 openvsp 包内的跨进程锁（打包版 __init__.py 提供）串行化。
+                _lock = getattr(vsp, "_vspaero_check_lock", None)
+                _unlock = getattr(vsp, "_vspaero_check_unlock", None)
+                _fh = _lock() if callable(_lock) else None
+                try:
+                    vsp.SetVSPAEROPath(str(target))
+                finally:
+                    if callable(_unlock):
+                        _unlock(_fh)
                 return str(target)
             except Exception as exc:  # noqa: BLE001
                 _log(_WARN, "SetVSPAEROPath(%s) 失败: %s", target, exc)

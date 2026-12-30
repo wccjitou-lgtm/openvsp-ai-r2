@@ -194,16 +194,23 @@ _OPENVSP_ROOT: str | None = None
 
 def _candidate_openvsp_roots() -> list[str]:
     candidates: list[str] = []
-    for env_name in ("OPENVSP_ROOT", "VSP_ROOT", "OPENVSP_HOME"):
-        value = os.environ.get(env_name)
-        if value:
-            candidates.append(value)
+    # 优先读取 V3.1 专属根目录与当前便携包/安装包同级目录，避免机器上遗留的旧版 OPENVSP_ROOT 抢占
+    v31_env = os.environ.get("OPENVSP_V31_ROOT")
+    if v31_env:
+        candidates.append(v31_env)
     # 便携包/安装包同级目录（<APP_ROOT>/ai/ai_design/vsp_bridge.py -> <APP_ROOT>）
     try:
         portable_root = Path(__file__).resolve().parents[2]
         candidates.append(str(portable_root))
     except IndexError:
         pass
+    for env_name in ("OPENVSP_ROOT", "VSP_ROOT", "OPENVSP_HOME"):
+        value = os.environ.get(env_name)
+        if value:
+            candidates.append(value)
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(str(Path(local_app) / "Programs" / "OpenVSP AI V3.1"))
     candidates.extend([
         r"C:\OpenVSP-3.51.3-win64",
         r"D:\OpenVSP-3.51.3-win64",
@@ -219,11 +226,18 @@ def _candidate_openvsp_roots() -> list[str]:
 
 
 def find_openvsp_root(root_hint: str | None = None) -> str | None:
-    """定位 OpenVSP 安装目录（包含 vspaero.exe 的目录）。"""
+    """定位 OpenVSP 安装目录（优先同时包含 vspaero.exe 与 Python API _vsp.pyd 的完整目录）。"""
     candidates: list[str] = []
     if root_hint:
         candidates.append(root_hint)
     candidates.extend(_candidate_openvsp_roots())
+    # 第一遍：要求同时具备 vspaero.exe 与 _vsp.pyd，防止用户机器上旧版上游 OPENVSP_ROOT 缺少 cp313 API 导致加载失败
+    for candidate in candidates:
+        folder = Path(candidate)
+        if (folder.is_dir()
+                and (folder / "vspaero.exe").is_file()
+                and (folder / "python" / "openvsp" / "openvsp" / "_vsp.pyd").is_file()):
+            return str(folder.resolve())
     for candidate in candidates:
         folder = Path(candidate)
         if folder.is_dir() and (folder / "vspaero.exe").is_file():
@@ -243,10 +257,18 @@ def ensure_openvsp(root_hint: str | None = None) -> Any:
             "请设置环境变量 OPENVSP_ROOT 或在配置 vsp.openvsp_root 指定。")
     _OPENVSP_ROOT = root
     py_root = Path(root) / "python"
-    for path in (py_root / "openvsp", py_root / "openvsp" / "openvsp",
-                 py_root / "degen_geom", py_root / "utilities"):
-        if path.is_dir() and str(path) not in sys.path:
-            sys.path.insert(0, str(path))
+    # 注意：绝不能把包内部目录 python/openvsp/openvsp 放进 sys.path，
+    # 否则 openvsp/utilities.py 中的 ``from utilities import RunManager``
+    # 会解析回它自己（循环导入）。只添加各包的父目录。
+    inner_pkg = os.path.normcase(os.path.normpath(str(py_root / "openvsp" / "openvsp")))
+    sys.path[:] = [p for p in sys.path
+                   if os.path.normcase(os.path.normpath(p or ".")) != inner_pkg]
+    wanted = [str(p) for p in (py_root / "utilities", py_root / "degen_geom",
+                               py_root / "openvsp") if p.is_dir()]
+    wanted_keys = {os.path.normcase(os.path.normpath(p)) for p in wanted}
+    sys.path[:] = [p for p in sys.path
+                   if os.path.normcase(os.path.normpath(p or ".")) not in wanted_keys]
+    sys.path[:0] = wanted
     try:
         if hasattr(os, "add_dll_directory"):
             os.add_dll_directory(root)
@@ -440,7 +462,14 @@ class VSPBridge:
                     dat_out = self.airfoil_cache_dir / f"uiuc_{safe}.dat"
                     dat_tmp = self.airfoil_cache_dir / f".uiuc_{safe}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
                     af_obj.resample(141).save(dat_tmp)
-                    os.replace(dat_tmp, dat_out)
+                    try:
+                        from .airfoils import publish_cached_file
+                        publish_cached_file(dat_out, dat_tmp.read_bytes())
+                    finally:
+                        try:
+                            dat_tmp.unlink()
+                        except OSError:
+                            pass
                     vsp.ChangeXSecShape(xss, xsec_index, vsp.XS_FILE_AIRFOIL)
                     xsec = vsp.GetXSec(xss, xsec_index)
                     vsp.ReadFileAirfoil(xsec, str(dat_out))

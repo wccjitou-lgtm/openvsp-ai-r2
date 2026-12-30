@@ -28,15 +28,36 @@ import time
 import unittest
 from pathlib import Path
 
+import tempfile
+
 HERE = Path(__file__).resolve().parent
 MCP_DIR = HERE.parent
 SERVER = MCP_DIR / "openvsp_mcp_server.py"
+
+
+def _default_workdir() -> Path:
+    env_ws = os.environ.get("OPENVSP_MCP_WORKDIR")
+    if env_ws:
+        return Path(env_ws).resolve()
+    cand = HERE / ("_workdir_%d" % os.getpid())
+    try:
+        cand.mkdir(parents=True, exist_ok=True)
+        cand.rmdir()
+        return cand.resolve()
+    except OSError:
+        return (Path(tempfile.gettempdir()) / ("openvsp_mcp_test_%d" % os.getpid())).resolve()
+
+
 # Unique per test process so concurrent runs (or an interrupted run) cannot
 # interfere with each other; OPENVSP_MCP_WORKDIR overrides the location.
-WORKDIR = Path(os.environ.get("OPENVSP_MCP_WORKDIR")
-               or (HERE / ("_workdir_%d" % os.getpid()))).resolve()
+WORKDIR = _default_workdir()
 
-DEFAULT_ROOT = r"D:\Zcoding\OpenVSP-3.51.3-win64"
+_BUNDLED_ROOT = MCP_DIR.parent
+DEFAULT_ROOT = (
+    str(_BUNDLED_ROOT)
+    if (_BUNDLED_ROOT / "vspaero.exe").is_file()
+    else (os.environ.get("OPENVSP_V31_ROOT") or r"D:\Zcoding\OpenVSP-3.51.3-win64")
+)
 OPENVSP_ROOT = os.environ.get("OPENVSP_ROOT") or DEFAULT_ROOT
 PYTHON = os.environ.get("OPENVSP_PYTHON") or sys.executable
 

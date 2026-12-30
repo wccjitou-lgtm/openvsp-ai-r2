@@ -384,8 +384,8 @@ def _parse_modification_ops(text: str) -> list[dict[str, Any]]:
         ("tandem_wing.area_m2", r"(?:串列)?后翼(?:面积|比例|尺寸)?|tandem\s*(?:rear|wing)"),
         ("winglet.scale", r"(?:翼梢)?小翼(?:面积|高度|尺寸|比例)?|winglet"),
     )
-    inc_words = r"(?:增加|增大|加长|延长|放大|提高|扩大|上调|increase\w*\s*(?:by)?)"
-    dec_words = r"(?:减小|减少|缩短|缩小|降低|减短|下调|decrease\w*\s*(?:by)?|reduce\w*\s*(?:by)?)"
+    inc_words = r"(?:增加|增大|加大|调大|加长|延长|增长|加宽|放大|提高|扩大|上调|increase\w*\s*(?:by)?)"
+    dec_words = r"(?:减小|减少|缩短|缩小|调小|变小|降低|减短|下调|decrease\w*\s*(?:by)?|reduce\w*\s*(?:by)?)"
     for target, subj in pct_patterns:
         m_inc = re.search(rf"(?:{subj})[^0-9。；;，,\n]{{0,8}}{inc_words}\s*{_POS_NUM}\s*(?:%|％)", text, re.IGNORECASE)
         if m_inc:
